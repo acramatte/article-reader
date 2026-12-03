@@ -13,7 +13,6 @@
 | Package and host speech inference | [HF inference](hf-inference.md) |
 | Find experiments, benchmarks, and device observations | [Experiment ledger](experiments.md) |
 | Repeat the native-media phone/recovery experiment | [Streaming spike and acceptance evidence](streaming-spike.md) |
-| Work with coding-agent session memory | [Funes tooling](funes.md) |
 
 ## How the documentation is organized
 

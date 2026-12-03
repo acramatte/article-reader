@@ -67,8 +67,10 @@ install_ffmpeg() {
 
 install_funes() {
   # Agent-memory CLI (https://github.com/huggingface/funes): recall over past
-  # sessions via `funes mcp` (registered in .amp/settings.json). Publishing is
-  # not done from this repository; it lives in acramatte/funes-memory-sync.
+  # sessions via `funes mcp` (registered in .amp/settings.json), reading the
+  # private Hub dataset acramatte/funes-memory with HF_TOKEN (read scope). A new
+  # machine must trust it once: `amp mcp approve funes`. Publishing is not done
+  # from this repository; it lives in acramatte/funes-memory-sync.
   if command -v funes >/dev/null 2>&1; then
     echo "    funes $(funes --version 2>/dev/null || echo present)"
     return
