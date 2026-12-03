@@ -111,6 +111,11 @@ test("units, clock times, dates, phone numbers, abbreviations and codes are spok
   assert.equal(speak("M. Dupont et Mme Martin, p. ex. le Dr Durand, c.-à-d. le n° 5, env. 30 personnes, etc. Fin.", "fr"),
     "Monsieur Dupont et Madame Martin, par exemple le Docteur Durand, c'est-à-dire le numéro cinq, environ trente personnes, et cetera. Fin.");
   assert.equal(speak("It ran on an H100 and an A100 in Q3, saved as MP3."), "It ran on an H one hundred and an A one hundred in Q three, saved as MP three.");
+  assert.equal(speak("Mrs. Lee: 5 MW, 48 kHz, 3 km², 3 m/s, 5 mL, 5 mg, 60 mph, 3 μs, 60 fps on an RTX 4090."),
+    "Missus Lee: five megawatts, forty-eight kilohertz, three square kilometers, three meters per second, five milliliters, five milligrams, sixty miles per hour, three microseconds, sixty fps on an RTX four thousand ninety.");
+  // French defaults to the masculine.
+  assert.equal(speak("MM. Dupont et Mlle Durand : le N° 5 a 21 voitures.", "fr"),
+    "Messieurs Dupont et Mademoiselle Durand : le Numéro cinq a vingt et un voitures.");
 });
 
 test("punctuation, paragraph boundaries and unit casing are preserved", () => {
