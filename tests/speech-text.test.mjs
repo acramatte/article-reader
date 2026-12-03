@@ -28,6 +28,8 @@ test("reported pronunciation failures are spoken as intended", () => {
     "We introduce Verify by Doing (V B D), and V B D’s gains on I O T.");
   assert.equal(speak("Le VbD marche.", "fr"), "Le V B D marche.");
   for (const text of ["MHz", "Vbd", "VBD", "aVbD", "VbDs", "LoRA", "PyTorch"]) assert.equal(speak(text), text, text);
+  // Binary byte units and TeX have the same shape but are not letter-by-letter acronyms.
+  assert.equal(speak("A 16 GiB card, 4 KiB pages, written in TeX."), "A sixteen GiB card, four KiB pages, written in TeX.");
 });
 
 test("common variants of the reported cases", () => {

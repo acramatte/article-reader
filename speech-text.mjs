@@ -183,9 +183,10 @@ function languageEdits(text, language, edits) {
     edits.add(match.index, match.index + match[0].length, "T L D R");
   }
   // "VbD", "BoN", "IoT": a lowercase letter between capitals was swallowed ("VbD" → "V D"). Spelled out like TL;DR.
-  // Units ("MHz") are words, not letters.
+  // Units ("MHz", "GiB") and "TeX" are words, not letters.
   for (const match of text.matchAll(/(?<![\p{L}\p{N}_])\p{Lu}\p{Ll}\p{Lu}(?![\p{L}\p{N}_])/gu)) {
-    if (!Object.hasOwn(unitNames, match[0])) edits.add(match.index, match.index + 3, [...match[0].toUpperCase()].join(" "));
+    if (Object.hasOwn(unitNames, match[0]) || /^(?:[KMGTPEZY]iB|TeX)$/.test(match[0])) continue;
+    edits.add(match.index, match.index + 3, [...match[0].toUpperCase()].join(" "));
   }
   abbreviationEdits(text, language, edits);
   phoneEdits(text, language, edits);
