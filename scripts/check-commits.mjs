@@ -1,38 +1,74 @@
-// Checks the commits a push or pull request adds against the conventions in AGENTS.md: a
-// Conventional-Commits type, a `Tests:` line, and a linear history (rebase, never merge).
+// Commit, branch and pull-request conventions, checked in CI (Commits workflow) and on every local
+// commit (.githooks/commit-msg, installed by `npm ci`).
 // Usage: node scripts/check-commits.mjs BASE HEAD   (BASE may be all zeros or unknown: HEAD alone is checked)
+//        node scripts/check-commits.mjs --message FILE   (commit-msg hook: checks the message and the staged files)
+// On pull requests CI also passes HEAD_REF (the branch) and PR_BODY (the description) through the environment.
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const types = ["feat", "fix", "refactor", "docs", "test", "chore"];
 
-export function commitProblems(message) {
+// The backend fetches and parses untrusted URLs and HTML: the SSRF filter, parsing isolation, the CSP and
+// host allowlist, and the resource caps live in these modules, and every change to them comes with a test.
+export const guarded = ["article.mjs", "isolate.mjs", "isolated-worker.mjs", "csp.mjs", "server.mjs",
+  "streaming-api.mjs", "streaming.mjs", "tts-provider.mjs"];
+
+export function commitProblems(message, files = []) {
   const problems = [];
-  const subject = message.split("\n", 1)[0];
-  if (!new RegExp(`^(?:${types.join("|")})(?:\\([a-z0-9-]+\\))?!?: \\S`).test(subject)) {
+  const lines = message.split("\n");
+  if (!new RegExp(`^(?:${types.join("|")})(?:\\([a-z0-9-]+\\))?!?: \\S`).test(lines[0])) {
     problems.push(`subject needs a type prefix (${types.join(", ")}), e.g. "fix(scope): imperative summary"`);
   }
-  if (!/^Tests: \S/m.test(message)) problems.push('body needs a "Tests:" line listing the checks that were run');
+  const tests = lines.findIndex(line => /^Tests: \S/.test(line));
+  if (tests < 0) problems.push('body needs a "Tests:" line listing the checks that were run');
+  else if (!lines.slice(1, tests).some(line => line.trim())) {
+    problems.push('body needs a paragraph before the "Tests:" line saying why: "Add X so that Y"');
+  }
+  const changed = files.filter(file => guarded.includes(file));
+  if (changed.length && !files.some(file => file.startsWith("tests/"))) {
+    problems.push(`${changed.join(", ")} changed without a change under tests/: changes to the SSRF filter, parsing isolation, CSP and resource caps need a test`);
+  }
   return problems;
 }
 
+export function branchProblems(name) {
+  return new RegExp(`^(?:${types.join("|")})/[a-z0-9][a-z0-9-]*$`).test(name)
+    ? [] : [`branch "${name}" should be named <type>/<slug>, e.g. fix/spool-limit`];
+}
+
+export function pullRequestProblems(body) {
+  return /^Tests: \S/m.test(body ?? "") ? [] : ['pull request description needs a "Tests:" line listing the checks that were run'];
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [base, head] = process.argv.slice(2);
-  if (!head) throw new Error("Usage: node scripts/check-commits.mjs BASE HEAD");
   const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  let known = !/^0+$/.test(base);
-  try { if (known) git("cat-file", "-e", `${base}^{commit}`); } catch { known = false; }
-  const range = known ? `${base}..${head}` : `${head}^!`; // HEAD^! is HEAD alone, without its ancestors.
+  const lines = text => text.split("\n").filter(Boolean);
   const failures = [];
-  for (const sha of git("rev-list", "--merges", range).split("\n").filter(Boolean)) {
-    failures.push(`${sha.slice(0, 7)}: merge commit; rebase onto the target branch instead`);
-  }
-  for (const sha of git("rev-list", "--no-merges", range).split("\n").filter(Boolean)) {
-    for (const problem of commitProblems(git("log", "-1", "--format=%B", sha))) failures.push(`${sha.slice(0, 7)}: ${problem}`);
+  let checked;
+  if (process.argv[2] === "--message") {
+    const message = readFileSync(process.argv[3], "utf8").split("\n").filter(line => !line.startsWith("#")).join("\n");
+    failures.push(...commitProblems(message, lines(git("diff", "--cached", "--name-only"))));
+    checked = "this commit";
+  } else {
+    const [base, head] = process.argv.slice(2);
+    if (!head) throw new Error("Usage: node scripts/check-commits.mjs BASE HEAD | --message FILE");
+    let known = !/^0+$/.test(base);
+    try { if (known) git("cat-file", "-e", `${base}^{commit}`); } catch { known = false; }
+    const range = known ? `${base}..${head}` : `${head}^!`; // HEAD^! is HEAD alone, without its ancestors.
+    for (const sha of lines(git("rev-list", "--merges", range))) {
+      failures.push(`${sha.slice(0, 7)}: merge commit; rebase onto the target branch instead`);
+    }
+    for (const sha of lines(git("rev-list", "--no-merges", range))) {
+      const problems = commitProblems(git("log", "-1", "--format=%B", sha), lines(git("show", "--name-only", "--format=", sha)));
+      for (const problem of problems) failures.push(`${sha.slice(0, 7)}: ${problem}`);
+    }
+    if (process.env.HEAD_REF) failures.push(...branchProblems(process.env.HEAD_REF), ...pullRequestProblems(process.env.PR_BODY));
+    checked = known ? `${base.slice(0, 7)}..${head.slice(0, 7)}` : head.slice(0, 7);
   }
   if (failures.length) {
-    console.error(`Commit conventions (AGENTS.md) not met:\n${failures.join("\n")}`);
+    console.error(`Commit conventions not met:\n${failures.join("\n")}\n(rules: scripts/check-commits.mjs)`);
     process.exitCode = 1;
-  } else console.log(`Commit conventions met for ${known ? `${base.slice(0, 7)}..${head.slice(0, 7)}` : head.slice(0, 7)}.`);
+  } else console.log(`Commit conventions met for ${checked}.`);
 }

@@ -18,8 +18,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check added commits (type prefix, Tests line, no merge commits)
+      - name: Check added commits, branch name and pull request description
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: node scripts/check-commits.mjs "$BASE" "$HEAD_SHA"
