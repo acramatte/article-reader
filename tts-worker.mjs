@@ -52,10 +52,13 @@ const mimiLoadWaiters = new Map();
 let loadedBundle = null; // { name, meta, tokenizer, sessions: { textConditioner, flowLmMain, flowLmFlow } }
 const loadedVoices = new Map(); // `${bundle}/${voice}` -> parsed PKV1
 let loadPromise = null;
+let loadQueue = Promise.resolve();
+let loadSeq = 0;
 let loadKey = null;
 let loadAbort = null;
 
 let activeRunId = 0;
+let activeRunBundle = null;
 let runQueue = Promise.resolve();
 let bufferedAheadSeconds = 0;
 let demandWaiter = null;
@@ -164,7 +167,7 @@ export async function compileFlowBundle({ createSession, assetBuffers, mimiLoad,
 
 function sendLoadMimi({ bundle, meta, mimiInitBytes, mimiModelBytes, ortWasmBuf }) {
   if (!mimiPort) {
-    return Promise.reject(new Error("Mimi worker channel is not initialized."));
+    return { loadId: null, promise: Promise.reject(new Error("Mimi worker channel is not initialized.")) };
   }
   const loadId = ++mimiLoadSeq;
   const mimiInitBuf = toOwnedArrayBuffer(mimiInitBytes);
@@ -183,36 +186,52 @@ function sendLoadMimi({ bundle, meta, mimiInitBytes, mimiModelBytes, ortWasmBuf 
     payload.ortWasmBuf = ortWasmBuf;
     transfer.push(ortWasmBuf);
   }
-  return new Promise((resolve, reject) => {
+  const promise = new Promise((resolve, reject) => {
     mimiLoadWaiters.set(loadId, { resolve, reject });
     mimiPort.postMessage(payload, transfer);
   });
+  return { loadId, promise };
+}
+
+function sendAbortMimi(loadId) {
+  if (loadId == null || !mimiPort) return;
+  mimiPort.postMessage({ type: "abort-load", loadId });
 }
 
 function postProgress(bundle, voice, stage, percent) {
   self.postMessage({ type: "progress", bundle, voice, stage, percent });
 }
 
-async function ensureLoaded({ bundle, voice, modelBaseUrl, revision }) {
+async function ensureLoaded({ bundle, voice, modelBaseUrl, revision, isPreload = false }) {
   const targetKey = `${revision}:${bundle}:${voice}`;
-  if (loadedBundle?.name === bundle && loadedVoices.has(`${bundle}/${voice}`)) {
+  if (!loadPromise && loadedBundle?.name === bundle && loadedVoices.has(`${bundle}/${voice}`)) {
     return { bundle: loadedBundle, voiceKv: loadedVoices.get(`${bundle}/${voice}`) };
   }
   if (loadPromise && loadKey === targetKey) {
     return loadPromise;
   }
+  const myLoadSeq = ++loadSeq;
   loadAbort?.abort();
   const controller = new AbortController();
   loadAbort = controller;
   loadKey = targetKey;
 
+  const prevLoad = loadQueue;
   const task = (async () => {
+    await prevLoad.catch(() => {});
+    controller.signal.throwIfAborted();
+    if (loadedBundle?.name === bundle && loadedVoices.has(`${bundle}/${voice}`)) {
+      postProgress(bundle, voice, "ready", 100);
+      return { bundle: loadedBundle, voiceKv: loadedVoices.get(`${bundle}/${voice}`) };
+    }
+
     const base = modelBaseUrl.replace(/\/+$/, "");
     const bundleUrl = `${base}/${bundle}/bundle.json`;
     const metaBuf = await fetchCachedAsset(bundleUrl, {
       key: `${revision}/${bundle}/bundle.json`,
       signal: controller.signal,
     });
+    controller.signal.throwIfAborted();
     const meta = JSON.parse(new TextDecoder().decode(metaBuf));
     const needBundle = loadedBundle?.name !== bundle;
     const filesToFetch = needBundle ? meta.files : [];
@@ -225,6 +244,7 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision }) {
     let lastPercent = -1;
 
     const report = (fileKey, loaded, total) => {
+      if (controller.signal.aborted) return;
       loadedByFile.set(fileKey, loaded);
       let sum = 0;
       for (const value of loadedByFile.values()) sum += value;
@@ -235,10 +255,6 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision }) {
         postProgress(bundle, voice, "downloading", percent);
       }
     };
-
-    if (needBundle) {
-      await releaseBundleSessions();
-    }
 
     const assetBuffers = new Map();
     const downloads = filesToFetch.map(async (file) => {
@@ -259,7 +275,9 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision }) {
           signal: controller.signal,
           onProgress: ({ loaded, total }) => report(voiceRel, loaded, total),
         });
-        loadedVoices.set(`${bundle}/${voice}`, parseVoiceKv(data));
+        if (!controller.signal.aborted) {
+          loadedVoices.set(`${bundle}/${voice}`, parseVoiceKv(data));
+        }
       })());
     }
 
@@ -274,9 +292,14 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision }) {
     controller.signal.throwIfAborted();
 
     if (needBundle) {
+      if (isPreload && activeRunBundle !== null && activeRunBundle !== bundle) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      await releaseBundleSessions();
+      controller.signal.throwIfAborted();
       postProgress(bundle, voice, "compiling", 100);
       // Kick off Mimi compilation on the second worker before compiling flow sessions so both compile in parallel.
-      const mimiLoad = sendLoadMimi({
+      const { loadId: mimiLoadId, promise: mimiLoad } = sendLoadMimi({
         bundle,
         meta,
         mimiInitBytes: assetBuffers.get("mimi_init.bin"),
@@ -290,20 +313,34 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision }) {
       if (ortWasm.flowWasm) {
         ort.env.wasm.wasmBinary = ortWasm.flowWasm;
       }
-      const sessions = await compileFlowBundle({
-        createSession: (modelBytes) => ort.InferenceSession.create(modelBytes, sessionOptions),
-        assetBuffers,
-        mimiLoad,
-        signal: controller.signal,
-        onAfterFirstCreate: () => {
-          if (ortWasm.flowWasm) {
-            ortInitialized = true;
-            ort.env.wasm.wasmBinary = undefined;
-          }
-        },
-      });
+      let sessions;
+      try {
+        sessions = await compileFlowBundle({
+          createSession: (modelBytes) => ort.InferenceSession.create(modelBytes, sessionOptions),
+          assetBuffers,
+          mimiLoad,
+          signal: controller.signal,
+          onAfterFirstCreate: () => {
+            if (ortWasm.flowWasm) {
+              ortInitialized = true;
+              ort.env.wasm.wasmBinary = undefined;
+            }
+          },
+        });
+      } catch (error) {
+        if (controller.signal.aborted) sendAbortMimi(mimiLoadId);
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        sendAbortMimi(mimiLoadId);
+        for (const session of Object.values(sessions)) {
+          await session?.release?.().catch(() => {});
+        }
+        controller.signal.throwIfAborted();
+      }
       await releaseBundleSessions();
       if (controller.signal.aborted) {
+        sendAbortMimi(mimiLoadId);
         for (const session of Object.values(sessions)) {
           await session?.release?.().catch(() => {});
         }
@@ -312,10 +349,13 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision }) {
       loadedBundle = { name: bundle, meta, tokenizer, sessions };
     }
 
-    postProgress(bundle, voice, "ready", 100);
+    if (myLoadSeq === loadSeq && !controller.signal.aborted) {
+      postProgress(bundle, voice, "ready", 100);
+    }
     return { bundle: loadedBundle, voiceKv: loadedVoices.get(`${bundle}/${voice}`) };
   })();
 
+  loadQueue = task;
   loadPromise = task;
   try {
     return await task;
@@ -492,125 +532,132 @@ async function runNarration(message) {
   const { runId, text, language, bundle, voice, speed = 1, modelBaseUrl, revision, startChunk = 0, startSeconds = 0 } = message;
   if (activeRunId !== runId) return;
 
-  if (typeof text !== "string" || text.length > MAX_TEXT_CHARS) {
-    if (activeRunId === runId) {
-      self.postMessage({
-        type: "error",
-        runId,
-        error: `Narration supports at most ${MAX_TEXT_CHARS.toLocaleString("en-US")} characters.`,
-      });
-    }
-    return;
-  }
-
-  let plan;
   try {
-    plan = planNarration(text, { language, firstLimit: FIRST_CHUNK_LIMIT, limit: CHUNK_LIMIT });
-  } catch (error) {
-    if (activeRunId === runId) {
-      self.postMessage({ type: "error", runId, error: error.message || "Could not prepare narration text." });
+    if (typeof text !== "string" || text.length > MAX_TEXT_CHARS) {
+      if (activeRunId === runId) {
+        self.postMessage({
+          type: "error",
+          runId,
+          error: `Narration supports at most ${MAX_TEXT_CHARS.toLocaleString("en-US")} characters.`,
+        });
+      }
+      return;
     }
-    return;
-  }
 
-  if (!plan.chunks.length) {
-    if (activeRunId === runId) {
-      const error = /[\p{L}\p{N}]/u.test(text)
-        ? "Nothing to narrate: the text only contains links."
-        : "Narration requires at least one letter or number.";
-      self.postMessage({ type: "error", runId, error });
+    let plan;
+    try {
+      plan = planNarration(text, { language, firstLimit: FIRST_CHUNK_LIMIT, limit: CHUNK_LIMIT });
+    } catch (error) {
+      if (activeRunId === runId) {
+        self.postMessage({ type: "error", runId, error: error.message || "Could not prepare narration text." });
+      }
+      return;
     }
-    return;
-  }
 
-  self.postMessage({
-    type: "plan",
-    runId,
-    sentences: plan.sentences.map(({ start, end }) => [start, end]),
-    totalChunks: plan.chunks.length,
-  });
-
-  let loaded;
-  try {
-    loaded = await ensureLoaded({ bundle, voice, modelBaseUrl, revision });
-  } catch (error) {
-    if (activeRunId === runId) {
-      self.postMessage({ type: "error", runId, error: error.message || "Could not load voice model." });
+    if (!plan.chunks.length) {
+      if (activeRunId === runId) {
+        const error = /[\p{L}\p{N}]/u.test(text)
+          ? "Nothing to narrate: the text only contains links."
+          : "Narration requires at least one letter or number.";
+        self.postMessage({ type: "error", runId, error });
+      }
+      return;
     }
-    return;
-  }
-  if (activeRunId !== runId) return;
 
-  const sampleRate = loaded.bundle.meta.sample_rate;
-  const samplesPerFrame = loaded.bundle.meta.samples_per_frame;
-  const frameSeconds = samplesPerFrame / sampleRate;
-  mimiPort.postMessage({ type: "run-begin", runId, speed, sampleRate, startSeconds });
-  let firstSubChunk = true;
+    self.postMessage({
+      type: "plan",
+      runId,
+      sentences: plan.sentences.map(({ start, end }) => [start, end]),
+      totalChunks: plan.chunks.length,
+    });
 
-  try {
-    for (let chunkIndex = Math.max(0, startChunk); chunkIndex < plan.chunks.length; chunkIndex++) {
-      if (activeRunId !== runId) return;
-      await waitForDemand(runId);
-      if (activeRunId !== runId) return;
+    let loaded;
+    try {
+      loaded = await ensureLoaded({ bundle, voice, modelBaseUrl, revision });
+    } catch (error) {
+      if (activeRunId === runId) {
+        self.postMessage({ type: "error", runId, error: error.message || "Could not load voice model." });
+      }
+      return;
+    }
+    if (activeRunId !== runId) return;
 
-      const chunk = plan.chunks[chunkIndex];
-      const sentenceIndexes = chunk.sentences;
-      const weights = sentenceIndexes.map((idx) => plan.sentences[idx].length + SENTENCE_PAUSE_CHARS);
-      const isLast = chunkIndex === plan.chunks.length - 1;
-      mimiPort.postMessage({
-        type: "chunk-begin",
-        runId,
-        chunkIndex,
-        from: sentenceIndexes[0],
-        weights,
-        chunkChars: chunk.text.length,
-      });
+    const sampleRate = loaded.bundle.meta.sample_rate;
+    const samplesPerFrame = loaded.bundle.meta.samples_per_frame;
+    const frameSeconds = samplesPerFrame / sampleRate;
+    mimiPort.postMessage({ type: "run-begin", runId, speed, sampleRate, startSeconds });
+    let firstSubChunk = true;
 
-      const subChunks = splitByTokenBudget(
-        chunk.text,
-        loaded.bundle.tokenizer,
-        loaded.bundle.meta.text,
-        MAX_TOKENS_PER_SUBCHUNK,
-      );
-
-      for (const subChunk of subChunks) {
+    try {
+      for (let chunkIndex = Math.max(0, startChunk); chunkIndex < plan.chunks.length; chunkIndex++) {
         if (activeRunId !== runId) return;
         await waitForDemand(runId);
         if (activeRunId !== runId) return;
-        mimiPort.postMessage({ type: "subchunk-reset", runId });
-        await synthesizeSubChunk(subChunk, loaded.bundle, loaded.voiceKv, runId, {
-          isFirstSubChunk: firstSubChunk,
-          onLatentBatch: ({ packed, count, fadeIn, fadeOut }) => {
-            if (activeRunId !== runId) return;
-            bufferedAheadSeconds += (count * frameSeconds) / speed;
-            mimiPort.postMessage(
-              { type: "decode-batch", runId, chunkIndex, count, latents: packed.buffer, fadeIn, fadeOut },
-              [packed.buffer],
-            );
-          },
+
+        const chunk = plan.chunks[chunkIndex];
+        const sentenceIndexes = chunk.sentences;
+        const weights = sentenceIndexes.map((idx) => plan.sentences[idx].length + SENTENCE_PAUSE_CHARS);
+        const isLast = chunkIndex === plan.chunks.length - 1;
+        mimiPort.postMessage({
+          type: "chunk-begin",
+          runId,
+          chunkIndex,
+          from: sentenceIndexes[0],
+          weights,
+          chunkChars: chunk.text.length,
         });
-        firstSubChunk = false;
+
+        const subChunks = splitByTokenBudget(
+          chunk.text,
+          loaded.bundle.tokenizer,
+          loaded.bundle.meta.text,
+          MAX_TOKENS_PER_SUBCHUNK,
+        );
+
+        for (const subChunk of subChunks) {
+          if (activeRunId !== runId) return;
+          await waitForDemand(runId);
+          if (activeRunId !== runId) return;
+          mimiPort.postMessage({ type: "subchunk-reset", runId });
+          await synthesizeSubChunk(subChunk, loaded.bundle, loaded.voiceKv, runId, {
+            isFirstSubChunk: firstSubChunk,
+            onLatentBatch: ({ packed, count, fadeIn, fadeOut }) => {
+              if (activeRunId !== runId) return;
+              bufferedAheadSeconds += (count * frameSeconds) / speed;
+              mimiPort.postMessage(
+                { type: "decode-batch", runId, chunkIndex, count, latents: packed.buffer, fadeIn, fadeOut },
+                [packed.buffer],
+              );
+            },
+          });
+          firstSubChunk = false;
+        }
+
+        if (activeRunId !== runId) return;
+        mimiPort.postMessage({
+          type: "chunk-end",
+          runId,
+          chunkIndex,
+          completed: chunkIndex + 1,
+          total: plan.chunks.length,
+          isLast,
+          from: sentenceIndexes[0],
+          weights,
+        });
       }
 
-      if (activeRunId !== runId) return;
-      mimiPort.postMessage({
-        type: "chunk-end",
-        runId,
-        chunkIndex,
-        completed: chunkIndex + 1,
-        total: plan.chunks.length,
-        isLast,
-        from: sentenceIndexes[0],
-        weights,
-      });
+      if (activeRunId === runId) {
+        mimiPort.postMessage({ type: "run-end", runId });
+      }
+    } catch (error) {
+      if (activeRunId === runId) {
+        self.postMessage({ type: "error", runId, error: error.message || "Speech synthesis failed." });
+      }
     }
-
+  } finally {
     if (activeRunId === runId) {
-      mimiPort.postMessage({ type: "run-end", runId });
-    }
-  } catch (error) {
-    if (activeRunId === runId) {
-      self.postMessage({ type: "error", runId, error: error.message || "Speech synthesis failed." });
+      activeRunId = 0;
+      activeRunBundle = null;
     }
   }
 }
@@ -632,7 +679,10 @@ if (isWorker) {
         else waiter.reject(new Error(reply.error || "Could not load Mimi decoder."));
       };
     } else if (message.type === "preload") {
-      void ensureLoaded(message).catch((error) => {
+      if (activeRunBundle !== null && activeRunBundle !== message.bundle) return;
+      const targetKey = `${message.revision}:${message.bundle}:${message.voice}`;
+      void ensureLoaded({ ...message, isPreload: true }).catch((error) => {
+        if (error?.name === "AbortError" || loadKey !== targetKey) return;
         self.postMessage({
           type: "preload-error",
           bundle: message.bundle,
@@ -642,10 +692,12 @@ if (isWorker) {
       });
     } else if (message.type === "start") {
       activeRunId = message.runId;
+      activeRunBundle = message.bundle;
       bufferedAheadSeconds = 0;
       wakeDemand();
       runQueue = runQueue.then(() => runNarration(message));
     } else if (message.type === "demand") {
+      if (message.runId != null && message.runId !== activeRunId) return;
       if (Number.isFinite(message.bufferedAheadSeconds)) {
         bufferedAheadSeconds = message.bufferedAheadSeconds;
         if (bufferedAheadSeconds < LOW_WATER_SECONDS) wakeDemand();
@@ -653,6 +705,7 @@ if (isWorker) {
     } else if (message.type === "stop") {
       if (!message.runId || activeRunId === message.runId) {
         activeRunId = 0;
+        activeRunBundle = null;
         bufferedAheadSeconds = 0;
         wakeDemand();
       }

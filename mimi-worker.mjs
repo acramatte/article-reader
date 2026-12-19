@@ -32,6 +32,7 @@ let mimiPort = null;
 let taskQueue = Promise.resolve();
 let ortInitialized = false;
 let latestLoadId = 0;
+const abortedLoadIds = new Set();
 let stoppedUpTo = 0;
 let activeRunId = 0;
 let loadedMimi = null; // { bundle, sampleRate, latentDim, mimiInit, session }
@@ -125,8 +126,10 @@ function emitAudio(runId, chunkIndex, samples) {
 
 async function handlePortMessage(msg) {
   if (!msg || typeof msg !== "object") return;
+  if (msg.type === "abort-load") return;
   if (msg.type === "load-mimi") {
-    if (msg.loadId < latestLoadId) {
+    if (msg.loadId < latestLoadId || abortedLoadIds.has(msg.loadId)) {
+      abortedLoadIds.delete(msg.loadId);
       mimiPort?.postMessage({ type: "mimi-load-error", loadId: msg.loadId, error: "Aborted" });
       return;
     }
@@ -153,7 +156,8 @@ async function handlePortMessage(msg) {
         ortInitialized = true;
         ort.env.wasm.wasmBinary = undefined;
       }
-      if (msg.loadId < latestLoadId) {
+      if (msg.loadId < latestLoadId || abortedLoadIds.has(msg.loadId)) {
+        abortedLoadIds.delete(msg.loadId);
         await session.release?.().catch(() => {});
         mimiPort?.postMessage({ type: "mimi-load-error", loadId: msg.loadId, error: "Aborted" });
         return;
@@ -313,12 +317,16 @@ self.addEventListener("message", (event) => {
       const payload = portEvent.data;
       if (payload?.type === "load-mimi" && payload.loadId > latestLoadId) {
         latestLoadId = payload.loadId;
+      } else if (payload?.type === "abort-load" && payload.loadId != null) {
+        abortedLoadIds.add(payload.loadId);
       }
       taskQueue = taskQueue.then(() => handlePortMessage(payload));
     };
   } else if (msg.type === "stop") {
     stoppedUpTo = Math.max(stoppedUpTo, msg.runId || activeRunId);
-    activeRunId = 0;
-    currentChunk = null;
+    if (activeRunId <= stoppedUpTo) {
+      activeRunId = 0;
+      currentChunk = null;
+    }
   }
 });

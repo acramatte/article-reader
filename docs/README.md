@@ -12,6 +12,7 @@
 | Deploy the reader on a private VPS | [Deployment runbook](deployment.md) |
 | Find experiments, benchmarks, and device observations | [Experiment ledger](experiments.md) |
 | Read historical mobile streaming evidence | [Streaming spike notes](streaming-spike.md) |
+| Review TLA+ specs, invariants, and counterexamples | [TLA+ specifications and invariants](tla-invariants.md) |
 
 ## Keeping it useful
 

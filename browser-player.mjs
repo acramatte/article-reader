@@ -66,6 +66,9 @@ export class BrowserPlayer {
     this.startedAt = now();
     this.audioCtx = null;
     this.ownsAudioCtx = false;
+    this.suspendPromise = null;
+    this.runId = null;
+    this.startedRun = false;
     this.tickTimer = null;
   }
 
@@ -195,11 +198,23 @@ export class BrowserPlayer {
     });
   }
 
+  suspendAudioContext() {
+    const promise = this.audioCtx?.suspend?.();
+    if (!promise) return;
+    const tracked = Promise.resolve(promise)
+      .catch(() => {})
+      .finally(() => {
+        if (this.suspendPromise === tracked) this.suspendPromise = null;
+        if (PLAYABLE.includes(this.phase)) this.ensureContextPlaying();
+      });
+    this.suspendPromise = tracked;
+  }
+
   startTick() {
     if (this.tickTimer !== null) return;
     this.tickTimer = this.setIntervalImpl(() => {
       if (!this.active || this.paused) return;
-      this.engine.sendDemand(this.queuedSeconds());
+      this.engine.sendDemand(this.queuedSeconds(), this.runId);
       this.savePosition();
       this.updateMediaSession();
       this.emit();
@@ -242,7 +257,8 @@ export class BrowserPlayer {
     this.currentChunkIndex = startChunk;
     this.completed = startChunk;
     this.startTick();
-    this.engine.start(
+    this.startedRun = true;
+    this.runId = this.engine.start(
       {
         text: this.content.text,
         voice: this.content.voice,
@@ -287,7 +303,7 @@ export class BrowserPlayer {
           } else if (this.phase === "playing") {
             this.pumpSchedule();
           }
-          this.engine.sendDemand(this.queuedSeconds());
+          this.engine.sendDemand(this.queuedSeconds(), this.runId);
           this.emit();
         },
         onChunkDone: ({ completed, total, from, timings }) => {
@@ -322,11 +338,21 @@ export class BrowserPlayer {
           if (this.active) this.fail(message);
         },
       },
-    );
+    ) ?? null;
   }
 
   ensureContextPlaying() {
     if (!PLAYABLE.includes(this.phase)) return;
+    if (this.generationDone && this.scheduled.length === 0 && this.pendingPcm.length === 0) {
+      this.finish();
+      return;
+    }
+    if (this.suspendPromise) {
+      void this.suspendPromise.then(() => {
+        if (PLAYABLE.includes(this.phase)) this.ensureContextPlaying();
+      });
+      return;
+    }
     let ctx;
     try {
       ctx = this.ensureAudioContext();
@@ -337,6 +363,10 @@ export class BrowserPlayer {
     if (ctx.state === "running") {
       this.startKeepAlive();
       this.pumpSchedule();
+      if (this.generationDone && this.scheduled.length === 0 && this.pendingPcm.length === 0 && PLAYABLE.includes(this.phase)) {
+        this.finish();
+        return;
+      }
       if (this.scheduled.length > 0 && !this.rebuffering && this.phase === "generating") {
         this.enter("playing");
         this.firstAudioSeconds ??= (this.now() - this.startedAt) / 1000;
@@ -345,9 +375,16 @@ export class BrowserPlayer {
       return;
     }
     ctx.resume().then(() => {
-      if (!PLAYABLE.includes(this.phase)) return;
+      if (!PLAYABLE.includes(this.phase)) {
+        if (this.paused && ctx.state === "running") this.suspendAudioContext();
+        return;
+      }
       this.startKeepAlive();
       this.pumpSchedule();
+      if (this.generationDone && this.scheduled.length === 0 && this.pendingPcm.length === 0 && PLAYABLE.includes(this.phase)) {
+        this.finish();
+        return;
+      }
       if (this.scheduled.length > 0 && !this.rebuffering && this.phase === "generating") {
         this.enter("playing");
         this.firstAudioSeconds ??= (this.now() - this.startedAt) / 1000;
@@ -428,13 +465,13 @@ export class BrowserPlayer {
       if (this.phase === "playing") {
         this.underruns++;
         this.rebuffering = true;
-        this.engine.sendDemand(0);
+        this.engine.sendDemand(0, this.runId);
         this.emit();
         return;
       }
     }
     this.pumpSchedule();
-    this.engine.sendDemand(this.queuedSeconds());
+    this.engine.sendDemand(this.queuedSeconds(), this.runId);
   }
 
   async restore() {
@@ -503,7 +540,7 @@ export class BrowserPlayer {
     this.lastPosition = this.position();
     this.enter("paused");
     this.stopTick();
-    void this.audioCtx?.suspend?.().catch?.(() => {});
+    this.suspendAudioContext();
     this.audio?.pause?.();
     this.savePosition(true);
     this.updateMediaSession();
@@ -512,6 +549,8 @@ export class BrowserPlayer {
 
   finish() {
     if (!this.enter("finished")) return;
+    this.startedRun = false;
+    this.runId = null;
     this.stopAudioNodes();
     this.bookmark?.clear();
     this.updateMediaSession();
@@ -521,7 +560,9 @@ export class BrowserPlayer {
   fail(message) {
     if (!this.active) return;
     this.error = message;
-    this.engine.stop();
+    if (this.startedRun) this.engine.stop(this.runId);
+    this.startedRun = false;
+    this.runId = null;
     this.stopAudioNodes();
     this.enter("error");
     this.bookmark?.clear();
@@ -548,10 +589,13 @@ export class BrowserPlayer {
 
   async shutdown() {
     if (!this.enter("stopping")) return;
-    this.engine.stop();
+    if (this.startedRun) this.engine.stop(this.runId);
+    this.startedRun = false;
+    this.runId = null;
     this.stopAudioNodes();
     this.emit();
     await this.ready;
+    if (this.phase !== "stopping") return;
     this.bookmark?.clear();
     this.enter("stopped");
     this.updateMediaSession();
@@ -581,7 +625,9 @@ export class BrowserPlayer {
     if (this.phase === "disposed") return;
     this.savePosition(true);
     this.enter("disposed");
-    this.engine.stop();
+    if (this.startedRun) this.engine.stop(this.runId);
+    this.startedRun = false;
+    this.runId = null;
     this.stopAudioNodes();
     if (this.ownsAudioCtx && this.audioCtx) {
       void this.audioCtx.close?.().catch?.(() => {});
