@@ -60,6 +60,9 @@ let loadAbort = null;
 let activeRunId = 0;
 let activeRunBundle = null;
 let runQueue = Promise.resolve();
+// Settles once the narration holding the loaded sessions stops calling them. A stop clears activeRunId
+// at once, but the stopped narration keeps running until its next activeRunId check.
+let synthesisInFlight = null;
 let bufferedAheadSeconds = 0;
 let demandWaiter = null;
 
@@ -105,6 +108,10 @@ async function waitForDemand(runId) {
       demandWaiter = resolve;
     });
   }
+}
+
+async function waitForSynthesisIdle() {
+  while (synthesisInFlight) await synthesisInFlight;
 }
 
 async function releaseBundleSessions() {
@@ -295,6 +302,8 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision, isPreload =
       if (isPreload && activeRunBundle !== null && activeRunBundle !== bundle) {
         throw new DOMException("Aborted", "AbortError");
       }
+      await waitForSynthesisIdle();
+      controller.signal.throwIfAborted();
       await releaseBundleSessions();
       controller.signal.throwIfAborted();
       postProgress(bundle, voice, "compiling", 100);
@@ -328,7 +337,7 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision, isPreload =
           },
         });
       } catch (error) {
-        if (controller.signal.aborted) sendAbortMimi(mimiLoadId);
+        sendAbortMimi(mimiLoadId);
         throw error;
       }
       if (controller.signal.aborted) {
@@ -338,6 +347,7 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision, isPreload =
         }
         controller.signal.throwIfAborted();
       }
+      await waitForSynthesisIdle();
       await releaseBundleSessions();
       if (controller.signal.aborted) {
         sendAbortMimi(mimiLoadId);
@@ -532,6 +542,7 @@ async function runNarration(message) {
   const { runId, text, language, bundle, voice, speed = 1, modelBaseUrl, revision, startChunk = 0, startSeconds = 0 } = message;
   if (activeRunId !== runId) return;
 
+  let endSynthesis = null;
   try {
     if (typeof text !== "string" || text.length > MAX_TEXT_CHARS) {
       if (activeRunId === runId) {
@@ -580,6 +591,7 @@ async function runNarration(message) {
       }
       return;
     }
+    synthesisInFlight = new Promise((resolve) => { endSynthesis = resolve; });
     if (activeRunId !== runId) return;
 
     const sampleRate = loaded.bundle.meta.sample_rate;
@@ -655,6 +667,10 @@ async function runNarration(message) {
       }
     }
   } finally {
+    if (endSynthesis) {
+      synthesisInFlight = null;
+      endSynthesis();
+    }
     if (activeRunId === runId) {
       activeRunId = 0;
       activeRunBundle = null;

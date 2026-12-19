@@ -101,10 +101,15 @@ export class BrowserPlayer {
       if (this.audioCtx.state === "interrupted" && PLAYABLE.includes(this.phase)) {
         this.lastPosition = this.position();
         this.enter("paused");
+        this.stopTick();
+        this.suspendAudioContext();
         this.audio?.pause?.();
         this.savePosition(true);
         this.updateMediaSession();
         this.emit();
+      } else if (this.audioCtx.state === "running" && this.paused && !this.suspendPromise) {
+        // WebKit resumes an interrupted context on its own when the interruption ends.
+        this.suspendAudioContext();
       }
     };
     return this.audioCtx;

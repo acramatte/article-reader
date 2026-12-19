@@ -713,9 +713,7 @@ test("CE-8 (AbortedPreloadNeverClobbersReady): aborted preload must not emit pre
   await import(`../tts-worker.mjs?ce=8&t=${Date.now()}`);
   const port = wireMimiPort(selfShim);
 
-  selfShim.dispatch("message", { type: "preload", bundle: "english", voice: "jane", modelBaseUrl: "/api/models", revision: "rev" });
-  await new Promise((r) => setTimeout(r, 30));
-
+  // Cold worker: nothing is loaded yet, so the english preload must cancel the french one.
   holdFrBundle = true;
   selfShim.dispatch("message", { type: "preload", bundle: "french", voice: "estelle", modelBaseUrl: "/api/models", revision: "rev" });
   await new Promise((r) => setTimeout(r, 15));
@@ -883,3 +881,149 @@ test("CE-5c: start() deduplicating onto an in-flight same-bundle preload must no
 });
 
 
+
+// ---------------------------------------------------------------------------
+// CE-3c: AudioContextMatchesPlaybackState across an interruption (phone call, Siri)
+// ---------------------------------------------------------------------------
+test("CE-3c (AudioContextMatchesPlaybackState): interruption pause must leave the context suspended after the interruption ends", async (t) => {
+  const { player, engine, ctx } = playerFixture(t);
+  await player.start(async () => content);
+  engine.handlers.onAudio({ chunkIndex: 0, samples: new Float32Array(24_000), sampleRate: 24_000, durationSeconds: 1 });
+  await flushMicrotasks();
+  assert.equal(player.phase, "playing");
+
+  ctx.state = "interrupted";
+  ctx.onstatechange();
+  await flushMicrotasks();
+  // WebKit puts an interrupted context back to "running" on its own when the interruption ends.
+  ctx.state = "running";
+  ctx.onstatechange();
+  await flushMicrotasks();
+
+  assert.equal(player.phase, "paused");
+  assert.ok(player.scheduled.length > 0);
+  assert.equal(ctx.state, "suspended");
+});
+
+// ---------------------------------------------------------------------------
+// CE-5d: NoUseAfterReleaseDuringSynthesis when stop() lands mid session.run()
+// ---------------------------------------------------------------------------
+test("CE-5d (NoUseAfterReleaseDuringSynthesis): preload after stop must not release sessions the stopped run is still using", async (t) => {
+  const { selfShim } = makeWorkerSelf(t);
+  makeFakeIndexedDb(t, { entries: makeModelEntries() });
+  const synthEntered = deferred();
+  const synthRelease = deferred();
+  const ortMock = makeOrtMock(t, {
+    async onRun(session, feeds) {
+      if (feeds.token_ids) {
+        synthEntered.resolve();
+        await synthRelease.promise;
+        return { embeddings: { data: new Float32Array(2), dispose() {} } };
+      }
+      if (feeds.c) return { flow_dir: { data: new Float32Array(2), dispose() {} } };
+      return {
+        conditioning: { data: new Float32Array(2), dispose() {} },
+        eos_logit: { data: new Float32Array([1]), dispose() {} },
+      };
+    },
+  });
+  await import(`../tts-worker.mjs?ce=5d&t=${Date.now()}`);
+  const port = wireMimiPort(selfShim);
+
+  selfShim.dispatch("message", { type: "preload", bundle: "english", voice: "jane", modelBaseUrl: "/api/models", revision: "rev" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(ortMock.stats().live, 3);
+
+  selfShim.dispatch("message", {
+    type: "start", runId: 1, text: "Hello.", language: "en", bundle: "english", voice: "jane",
+    speed: 1, modelBaseUrl: "/api/models", revision: "rev",
+  });
+  await synthEntered.promise;
+
+  // The user presses Stop, then picks a French voice (main.js preloads on voice change).
+  selfShim.dispatch("message", { type: "stop", runId: 1 });
+  selfShim.dispatch("message", { type: "preload", bundle: "french", voice: "estelle", modelBaseUrl: "/api/models", revision: "rev" });
+  await new Promise((r) => setTimeout(r, 40));
+  const releasedWhileRunPending = ortMock.sessions.filter((s) => s.id <= 3 && s.released).length;
+
+  synthRelease.resolve();
+  await new Promise((r) => setTimeout(r, 40));
+  port.close();
+  assert.equal(releasedWhileRunPending, 0, "english sessions released while the stopped run was inside session.run()");
+  // Once the stopped run leaves run(), the french preload goes ahead.
+  assert.equal(ortMock.sessions.filter((s) => s.id <= 3 && s.released).length, 3);
+  assert.equal(ortMock.stats().live, 3);
+});
+
+// ---------------------------------------------------------------------------
+// CE-9a & CE-9b: NoSessionLeakWhenQuiescent after a real (non-abort) compile failure
+// ---------------------------------------------------------------------------
+test("CE-9a (NoSessionLeakWhenQuiescent): a real flow compile failure must cancel its Mimi load", async (t) => {
+  const { selfShim, posted } = makeWorkerSelf(t);
+  makeFakeIndexedDb(t, { entries: makeModelEntries() });
+  let failNextCreate = false;
+  makeOrtMock(t, {
+    async onCreate() {
+      if (failNextCreate) {
+        failNextCreate = false;
+        throw new Error("corrupt text_conditioner.onnx");
+      }
+    },
+  });
+  await import(`../tts-worker.mjs?ce=9a&t=${Date.now()}`);
+  const portMsgs = [];
+  const channel = new MessageChannel();
+  selfShim.dispatch("message", { type: "init-port", port: channel.port1 });
+  channel.port2.onmessage = (event) => {
+    const msg = event.data;
+    portMsgs.push({ type: msg.type, loadId: msg.loadId, bundle: msg.bundle });
+    if (msg.type === "load-mimi") {
+      setTimeout(() => channel.port2.postMessage({ type: "mimi-loaded", loadId: msg.loadId, ortInitialized: true }), 10);
+    }
+  };
+  t.after(() => { channel.port1.close(); channel.port2.close(); });
+
+  selfShim.dispatch("message", { type: "preload", bundle: "english", voice: "jane", modelBaseUrl: "/api/models", revision: "rev" });
+  await new Promise((r) => setTimeout(r, 60));
+  failNextCreate = true;
+  selfShim.dispatch("message", { type: "preload", bundle: "french", voice: "estelle", modelBaseUrl: "/api/models", revision: "rev" });
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.deepEqual(posted.filter((m) => m.type === "preload-error").map((m) => m.error), ["corrupt text_conditioner.onnx"]);
+  const frenchLoad = portMsgs.find((m) => m.type === "load-mimi" && m.bundle === "french");
+  assert.ok(frenchLoad, "expected a french load-mimi");
+  assert.ok(
+    portMsgs.some((m) => m.type === "abort-load" && m.loadId === frenchLoad.loadId),
+    "expected abort-load for the failed french Mimi load",
+  );
+});
+
+test("CE-9b (NoSessionLeakWhenQuiescent): abort-load after a Mimi load finished must release that decoder", async (t) => {
+  const { selfShim } = makeWorkerSelf(t);
+  const ortMock = makeOrtMock(t);
+  await import(`../mimi-worker.mjs?ce=9b&t=${Date.now()}`);
+  const channel = new MessageChannel();
+  selfShim.dispatch("message", { type: "init-port", port: channel.port1 });
+  const loaded = deferred();
+  channel.port2.onmessage = (ev) => {
+    if (ev.data?.type === "mimi-loaded") loaded.resolve();
+    if (ev.data?.type === "mimi-load-error") loaded.reject(new Error(ev.data.error));
+  };
+  t.after(() => { channel.port1.close(); channel.port2.close(); });
+
+  channel.port2.postMessage({
+    type: "load-mimi",
+    loadId: 1,
+    bundle: "french",
+    sampleRate: 24_000,
+    latentDim: 2,
+    mimiInitBuf: makeMimiInitBytes(),
+    mimiModelBuf: new ArrayBuffer(1),
+  });
+  await loaded.promise;
+  assert.equal(ortMock.stats().live, 1);
+
+  channel.port2.postMessage({ type: "abort-load", loadId: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ortMock.stats().live, 0);
+});
