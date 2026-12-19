@@ -17,10 +17,12 @@ CONSTANTS
   MaxBuf,
   HighWater,
   LowWater,
-  MaxPauses
+  MaxPauses,
+  MaxInterrupts
 
 ASSUME Fixed \in BOOLEAN
 ASSUME MaxRuns >= 2 /\ MaxChunks >= 1 /\ MaxBuf >= HighWater /\ HighWater > LowWater /\ LowWater >= 1
+ASSUME MaxInterrupts \in Nat
 
 VARIABLES
   \* Player (main thread)
@@ -41,6 +43,8 @@ VARIABLES
   mediaSessionOwner,
   pauseCount,
   demandSent,
+  \* Audio-session interruptions begun so far (phone call, Siri); bounds the environment.
+  interruptCount,
 
   \* Engine (main thread)
   eRunSeq,
@@ -73,13 +77,20 @@ VARIABLES
 vars == <<
   pPhase, pResumeTo, pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
   ctxState, ctxSuspendPending, ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
-  bookmarkOwner, mediaSessionOwner, pauseCount, demandSent,
+  bookmarkOwner, mediaSessionOwner, pauseCount, demandSent, interruptCount,
   eRunSeq, eActiveRunId,
   qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
   tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
   mActiveRunId, mStoppedUpTo, mCurrentChunk,
   mKilledNewerRun, clobberedNewPlayer, staleDemandApplied
 >>
+
+\* Parts of the onstatechange fix, each on exactly when Fixed is. The counterexample checks switch
+\* one off at a time.
+\*   On "interrupted" while playable: stopTick() and suspendAudioContext() besides pausing.
+SuspendOnInterruption == Fixed
+\*   On "running" while paused with no suspend() pending: suspendAudioContext().
+ResuspendWhenRunningWhilePaused == Fixed
 
 Max(a, b) == IF a >= b THEN a ELSE b
 Min(a, b) == IF a <= b THEN a ELSE b
@@ -103,6 +114,7 @@ Init ==
   /\ mediaSessionOwner = 1
   /\ pauseCount = 0
   /\ demandSent = FALSE
+  /\ interruptCount = 0
   /\ eRunSeq = 1
   /\ eActiveRunId = 1
   /\ qMainToTts = << [type |-> "start", runId |-> 1, buf |-> 0] >>
@@ -131,7 +143,7 @@ TypeOK ==
   /\ pPending \in 0..MaxBuf
   /\ pScheduled \in 0..MaxBuf
   /\ pFirstAudio \in BOOLEAN
-  /\ ctxState \in {"suspended", "running"}
+  /\ ctxState \in {"suspended", "running", "interrupted"}
   /\ ctxSuspendPending \in BOOLEAN
   /\ ctxResumePending \in BOOLEAN
   /\ pOldShutdownPending \in BOOLEAN
@@ -140,6 +152,7 @@ TypeOK ==
   /\ mediaSessionOwner \in 0..MaxRuns
   /\ pauseCount \in 0..MaxPauses
   /\ demandSent \in BOOLEAN
+  /\ interruptCount \in 0..MaxInterrupts
   /\ eRunSeq \in 0..MaxRuns
   /\ eActiveRunId \in 0..MaxRuns
   /\ tActiveRunId \in 0..MaxRuns
@@ -190,11 +203,11 @@ UserPause ==
   /\ pauseCount' = pauseCount + 1
   /\ pResumeTo' = pPhase
   /\ pPhase' = "paused"
-  /\ ctxSuspendPending' = (ctxState = "running" \/ ctxResumePending \/ ctxSuspendPending)
+  /\ ctxSuspendPending' = (ctxState \in {"running", "interrupted"} \/ ctxResumePending \/ ctxSuspendPending)
   /\ UNCHANGED <<
        pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
        ctxState, ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
-       bookmarkOwner, mediaSessionOwner, demandSent,
+       bookmarkOwner, mediaSessionOwner, demandSent, interruptCount,
        eRunSeq, eActiveRunId,
        qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -210,7 +223,7 @@ UserResume ==
        /\ UNCHANGED <<
             pRunId, pGenDone, pFirstAudio,
             ctxState, ctxSuspendPending, ctxResumePending,
-            pOldShutdownPending, pOldShutdownRunId, pauseCount, demandSent,
+            pOldShutdownPending, pOldShutdownRunId, pauseCount, interruptCount, demandSent,
             eRunSeq,
             qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
             tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -224,7 +237,7 @@ UserResume ==
           THEN
             IF ctxSuspendPending
             THEN UNCHANGED <<ctxResumePending, pScheduled, pPending, pRebuffering, pFirstAudio>>
-            ELSE IF ctxState = "suspended"
+            ELSE IF ctxState # "running"
             THEN
               /\ ctxResumePending' = TRUE
               /\ UNCHANGED <<pScheduled, pPending, pRebuffering, pFirstAudio>>
@@ -255,7 +268,7 @@ UserResume ==
        /\ UNCHANGED <<
             pRunId, pGenDone, ctxState, ctxSuspendPending,
             pOldShutdownPending, pOldShutdownRunId,
-            bookmarkOwner, mediaSessionOwner, pauseCount, demandSent,
+            bookmarkOwner, mediaSessionOwner, pauseCount, interruptCount, demandSent,
             eRunSeq, eActiveRunId,
             qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
             tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -283,7 +296,7 @@ UserStartShutdown ==
   /\ UNCHANGED <<
        pRunId, pGenDone, pFirstAudio,
        ctxState, ctxSuspendPending, ctxResumePending,
-       bookmarkOwner, mediaSessionOwner, pauseCount, demandSent,
+       bookmarkOwner, mediaSessionOwner, pauseCount, interruptCount, demandSent,
        eRunSeq,
        qTtsToMimi, qMimiToMain,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -315,7 +328,7 @@ ShutdownCompletes ==
   /\ IF Fixed THEN UNCHANGED clobberedNewPlayer ELSE TRUE
   /\ UNCHANGED <<
        pResumeTo, pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
-       ctxState, ctxSuspendPending, ctxResumePending, pauseCount, demandSent,
+       ctxState, ctxSuspendPending, ctxResumePending, pauseCount, interruptCount, demandSent,
        eRunSeq, eActiveRunId,
        qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -357,7 +370,7 @@ DisposeAndRestart ==
             THEN Append(qMainToMimi, [type |-> "stop", runId |-> oldId])
             ELSE qMainToMimi
   /\ UNCHANGED <<
-       pOldShutdownPending, pOldShutdownRunId, pauseCount,
+       pOldShutdownPending, pOldShutdownRunId, pauseCount, interruptCount,
        qTtsToMimi, qMimiToMain,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
        mActiveRunId, mStoppedUpTo, mCurrentChunk,
@@ -375,7 +388,7 @@ MainSendDemand ==
   /\ UNCHANGED <<
        pPhase, pResumeTo, pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
        ctxState, ctxSuspendPending, ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
-       bookmarkOwner, mediaSessionOwner, pauseCount,
+       bookmarkOwner, mediaSessionOwner, pauseCount, interruptCount,
        eRunSeq, eActiveRunId,
        qMainToMimi, qTtsToMimi, qMimiToMain,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -387,9 +400,11 @@ MainSendDemand ==
 \* Async Web AudioContext transitions
 \* ---------------------------------------------------------------------------
 
+\* suspend() settling during an interruption leaves the context "interrupted": WebKit may still put
+\* it back to "running" when the interruption ends (the adversarial choice).
 CtxSuspendCompletes ==
   /\ ctxSuspendPending
-  /\ ctxState' = "suspended"
+  /\ ctxState' = IF ctxState = "interrupted" THEN "interrupted" ELSE "suspended"
   /\ ctxSuspendPending' = FALSE
   /\ IF Fixed /\ pPhase \in Playable
      THEN
@@ -405,7 +420,7 @@ CtxSuspendCompletes ==
        /\ UNCHANGED <<pPhase, pResumeTo, pPending, pScheduled, pRebuffering, pFirstAudio,
                       ctxResumePending, bookmarkOwner, mediaSessionOwner, eActiveRunId>>
   /\ UNCHANGED <<
-       pRunId, pGenDone, pOldShutdownPending, pOldShutdownRunId, pauseCount, demandSent,
+       pRunId, pGenDone, pOldShutdownPending, pOldShutdownRunId, pauseCount, interruptCount, demandSent,
        eRunSeq,
        qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -413,8 +428,10 @@ CtxSuspendCompletes ==
        mKilledNewerRun, clobberedNewPlayer, staleDemandApplied
      >>
 
+\* resume() on an interrupted context settles only once the interruption ends.
 CtxResumeCompletes ==
   /\ ctxResumePending
+  /\ ctxState # "interrupted"
   /\ ctxState' = "running"
   /\ ctxResumePending' = FALSE
   /\ IF Fixed /\ pPhase = "paused"
@@ -439,8 +456,52 @@ CtxResumeCompletes ==
        /\ UNCHANGED <<pPhase, pResumeTo, pPending, pScheduled, pRebuffering, pFirstAudio,
                       ctxSuspendPending, bookmarkOwner, mediaSessionOwner, eActiveRunId>>
   /\ UNCHANGED <<
-       pRunId, pGenDone, pOldShutdownPending, pOldShutdownRunId, pauseCount, demandSent,
+       pRunId, pGenDone, pOldShutdownPending, pOldShutdownRunId, pauseCount, interruptCount, demandSent,
        eRunSeq,
+       qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
+       tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
+       mActiveRunId, mStoppedUpTo, mCurrentChunk,
+       mKilledNewerRun, clobberedNewPlayer, staleDemandApplied
+     >>
+
+\* WebKit audio-session interruption (phone call, Siri) of a running context. onstatechange sees
+\* "interrupted" while playable and pauses; the fix also stops the tick and calls suspend().
+CtxInterruptBegin ==
+  /\ interruptCount < MaxInterrupts
+  /\ ctxState = "running"
+  /\ interruptCount' = interruptCount + 1
+  /\ ctxState' = "interrupted"
+  /\ IF pPhase \in Playable
+     THEN
+       /\ pPhase' = "paused"
+       /\ pResumeTo' = pPhase
+       /\ ctxSuspendPending' = (SuspendOnInterruption \/ ctxSuspendPending)
+     ELSE
+       UNCHANGED <<pPhase, pResumeTo, ctxSuspendPending>>
+  /\ UNCHANGED <<
+       pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
+       ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
+       bookmarkOwner, mediaSessionOwner, pauseCount, demandSent,
+       eRunSeq, eActiveRunId,
+       qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
+       tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
+       mActiveRunId, mStoppedUpTo, mCurrentChunk,
+       mKilledNewerRun, clobberedNewPlayer, staleDemandApplied
+     >>
+
+\* The interruption ends and WebKit puts the context back to "running" on its own, even if suspend()
+\* settled meanwhile. The fixed onstatechange re-suspends a paused player with no suspend() pending.
+CtxInterruptEnd ==
+  /\ ctxState = "interrupted"
+  /\ ctxState' = "running"
+  /\ IF ResuspendWhenRunningWhilePaused /\ pPhase = "paused" /\ ~ctxSuspendPending
+     THEN ctxSuspendPending' = TRUE
+     ELSE UNCHANGED ctxSuspendPending
+  /\ UNCHANGED <<
+       pPhase, pResumeTo, pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
+       ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
+       bookmarkOwner, mediaSessionOwner, pauseCount, demandSent, interruptCount,
+       eRunSeq, eActiveRunId,
        qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
        mActiveRunId, mStoppedUpTo, mCurrentChunk,
@@ -482,7 +543,7 @@ AudioNodeEnds ==
        /\ UNCHANGED <<pPhase, pResumeTo, pFirstAudio, pPending, pRebuffering, bookmarkOwner, mediaSessionOwner, eActiveRunId>>
   /\ UNCHANGED <<
        pRunId, pGenDone, ctxState, ctxSuspendPending, ctxResumePending,
-       pOldShutdownPending, pOldShutdownRunId, pauseCount, demandSent,
+       pOldShutdownPending, pOldShutdownRunId, pauseCount, interruptCount, demandSent,
        eRunSeq,
        qMainToTts, qMainToMimi, qTtsToMimi, qMimiToMain,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -533,7 +594,7 @@ TtsRecvMain ==
   /\ UNCHANGED <<
        pPhase, pResumeTo, pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
        ctxState, ctxSuspendPending, ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
-       bookmarkOwner, mediaSessionOwner, pauseCount, demandSent,
+       bookmarkOwner, mediaSessionOwner, pauseCount, interruptCount, demandSent,
        eRunSeq, eActiveRunId,
        qMainToMimi, qTtsToMimi, qMimiToMain,
        tRunningRunId, tChunksLeft,
@@ -557,7 +618,7 @@ TtsStartQueuedRun ==
   /\ UNCHANGED <<
        pPhase, pResumeTo, pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
        ctxState, ctxSuspendPending, ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
-       bookmarkOwner, mediaSessionOwner, pauseCount, demandSent,
+       bookmarkOwner, mediaSessionOwner, pauseCount, interruptCount, demandSent,
        eRunSeq, eActiveRunId,
        qMainToTts, qMainToMimi, qMimiToMain,
        tActiveRunId, tBufAhead, tDemandWait,
@@ -593,7 +654,7 @@ TtsStepRun ==
   /\ UNCHANGED <<
        pPhase, pResumeTo, pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
        ctxState, ctxSuspendPending, ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
-       bookmarkOwner, mediaSessionOwner, pauseCount, demandSent,
+       bookmarkOwner, mediaSessionOwner, pauseCount, interruptCount, demandSent,
        eRunSeq, eActiveRunId,
        qMainToTts, qMainToMimi, qMimiToMain,
        tActiveRunId, tRunQueue,
@@ -629,7 +690,7 @@ MimiRecvStop ==
   /\ UNCHANGED <<
        pPhase, pResumeTo, pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
        ctxState, ctxSuspendPending, ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
-       bookmarkOwner, mediaSessionOwner, pauseCount, demandSent,
+       bookmarkOwner, mediaSessionOwner, pauseCount, interruptCount, demandSent,
        eRunSeq, eActiveRunId,
        qMainToTts, qTtsToMimi, qMimiToMain,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -662,7 +723,7 @@ MimiRecvPort ==
   /\ UNCHANGED <<
        pPhase, pResumeTo, pRunId, pGenDone, pRebuffering, pPending, pScheduled, pFirstAudio,
        ctxState, ctxSuspendPending, ctxResumePending, pOldShutdownPending, pOldShutdownRunId,
-       bookmarkOwner, mediaSessionOwner, pauseCount, demandSent,
+       bookmarkOwner, mediaSessionOwner, pauseCount, interruptCount, demandSent,
        eRunSeq, eActiveRunId,
        qMainToTts, qMainToMimi,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
@@ -741,7 +802,7 @@ MainRecvMimi ==
                               ctxResumePending, bookmarkOwner, mediaSessionOwner, eActiveRunId>>
   /\ UNCHANGED <<
        pRunId, ctxState, ctxSuspendPending, pOldShutdownPending, pOldShutdownRunId,
-       pauseCount, demandSent, eRunSeq,
+       pauseCount, interruptCount, demandSent, eRunSeq,
        qMainToTts, qMainToMimi, qTtsToMimi,
        tActiveRunId, tRunQueue, tRunningRunId, tChunksLeft, tBufAhead, tDemandWait,
        mActiveRunId, mStoppedUpTo, mCurrentChunk,
@@ -757,6 +818,8 @@ Next ==
   \/ MainSendDemand
   \/ CtxSuspendCompletes
   \/ CtxResumeCompletes
+  \/ CtxInterruptBegin
+  \/ CtxInterruptEnd
   \/ AudioNodeEnds
   \/ TtsRecvMain
   \/ TtsStartQueuedRun
@@ -765,11 +828,13 @@ Next ==
   \/ MimiRecvPort
   \/ MainRecvMimi
 
-\* System fairness (user actions are NOT forced).
+\* System fairness (user actions are NOT forced). Interruptions are not forced to begin, but each
+\* one ends: a resume() issued during an interruption cannot settle before the interruption ends.
 Fairness ==
   /\ WF_vars(ShutdownCompletes)
   /\ WF_vars(CtxSuspendCompletes)
   /\ WF_vars(CtxResumeCompletes)
+  /\ WF_vars(CtxInterruptEnd)
   /\ WF_vars(AudioNodeEnds)
   /\ WF_vars(TtsRecvMain)
   /\ WF_vars(TtsStartQueuedRun)
@@ -790,9 +855,11 @@ NoStaleStopKillsNewerRun == ~mKilledNewerRun
 NoStuckPlayingAfterDone ==
   ~(pPhase = "playing" /\ pGenDone /\ pPending = 0 /\ pScheduled = 0 /\ ~ctxResumePending /\ ~ctxSuspendPending)
 
+\* A paused player may sit on an "interrupted" context while the interruption lasts; once it ends and
+\* pending suspend()/resume() calls settle, the context must be suspended.
 AudioContextMatchesPlaybackState ==
   /\ ((pPhase = "playing" /\ pScheduled > 0 /\ ~ctxResumePending /\ ~ctxSuspendPending) => ctxState = "running")
-  /\ ((pPhase = "paused"  /\ pScheduled > 0 /\ ~ctxSuspendPending /\ ~ctxResumePending) => ctxState = "suspended")
+  /\ ((pPhase = "paused"  /\ pScheduled > 0 /\ ~ctxSuspendPending /\ ~ctxResumePending) => ctxState \in {"suspended", "interrupted"})
 
 DisposedShutdownDoesNotClobberNewPlayer == ~clobberedNewPlayer
 

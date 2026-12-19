@@ -35,7 +35,7 @@ let latestLoadId = 0;
 const abortedLoadIds = new Set();
 let stoppedUpTo = 0;
 let activeRunId = 0;
-let loadedMimi = null; // { bundle, sampleRate, latentDim, mimiInit, session }
+let loadedMimi = null; // { loadId, bundle, sampleRate, latentDim, mimiInit, session }
 
 let mimiState = null; // { feeds, initialSet }
 let stretcher = null;
@@ -124,24 +124,32 @@ function emitAudio(runId, chunkIndex, samples) {
   );
 }
 
+async function releaseLoadedMimi() {
+  clearMimiState();
+  const session = loadedMimi?.session;
+  loadedMimi = null;
+  try {
+    await session?.release?.();
+  } catch {
+    /* Ignore release errors: the decoder is being discarded. */
+  }
+}
+
 async function handlePortMessage(msg) {
   if (!msg || typeof msg !== "object") return;
-  if (msg.type === "abort-load") return;
+  if (msg.type === "abort-load") {
+    // Queued behind its load-mimi, so that load has settled: release it if it went live anyway.
+    abortedLoadIds.delete(msg.loadId);
+    if (loadedMimi?.loadId === msg.loadId) await releaseLoadedMimi();
+    return;
+  }
   if (msg.type === "load-mimi") {
     if (msg.loadId < latestLoadId || abortedLoadIds.has(msg.loadId)) {
       abortedLoadIds.delete(msg.loadId);
       mimiPort?.postMessage({ type: "mimi-load-error", loadId: msg.loadId, error: "Aborted" });
       return;
     }
-    clearMimiState();
-    if (loadedMimi?.session) {
-      try {
-        await loadedMimi.session.release?.();
-      } catch {
-        /* Ignore release errors when switching bundles. */
-      }
-      loadedMimi = null;
-    }
+    await releaseLoadedMimi();
     let session = null;
     try {
       const mimiInit = parseMimiInit(new Uint8Array(msg.mimiInitBuf));
@@ -163,6 +171,7 @@ async function handlePortMessage(msg) {
         return;
       }
       loadedMimi = {
+        loadId: msg.loadId,
         bundle: msg.bundle,
         sampleRate: msg.sampleRate,
         latentDim: msg.latentDim,
