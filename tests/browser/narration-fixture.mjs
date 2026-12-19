@@ -1,121 +1,275 @@
-import { randomUUID } from "node:crypto";
-import { createServer } from "node:http";
-import { once } from "node:events";
 import { expect } from "@playwright/test";
+import { contentSecurityPolicy } from "../../csp.mjs";
 
-export const BOOKMARK_KEY = "reader.streaming.resume.v1";
+export const BOOKMARK_KEY = "reader.browser.resume.v1";
 export const deferred = () => {
   let resolve;
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
 };
 
-// SYNTHETIC/UI-only: real native media decoding, never Pocket TTS/provider acceptance.
-function syntheticWav(seconds) {
-  const rate = 8000;
-  const samples = Math.round(rate * seconds);
-  const audio = Buffer.alloc(44 + samples * 2);
-  audio.write("RIFF", 0);
-  audio.writeUInt32LE(audio.length - 8, 4);
-  audio.write("WAVEfmt ", 8);
-  audio.writeUInt32LE(16, 16);
-  audio.writeUInt16LE(1, 20);
-  audio.writeUInt16LE(1, 22);
-  audio.writeUInt32LE(rate, 24);
-  audio.writeUInt32LE(rate * 2, 28);
-  audio.writeUInt16LE(2, 32);
-  audio.writeUInt16LE(16, 34);
-  audio.write("data", 36);
-  audio.writeUInt32LE(samples * 2, 40);
-  for (let i = 0; i < samples; i++) audio.writeInt16LE(Math.round(1000 * Math.sin(2 * Math.PI * 220 * i / rate)), 44 + i * 2);
-  return audio;
-}
+// SYNTHETIC/UI-only worker served under the production CSP: real BrowserPlayer, real AudioContext,
+// real NarrationHighlight, never real Pocket TTS inference.
+const syntheticWorkerSource = `
+let activeRunId = 0;
+let pollAbort = null;
 
-export async function mockNarration(page, { seconds = 12, state = "ready", generated = 1, total = 1,
-  warming = false, mediaGate, stopGate, statusGate, admissionGate, sentences, timings } = {}) {
-  // `sentences`/`timings` are synthetic too: given offsets and times, not derived from the audio.
-  const fixture = { sentences, timings, requests: [], stops: [], contentReads: [], mediaReads: [], statusReads: [], sessions: new Map(),
-    status: { state, generated, total, warming }, statusCode: 200, admissionError: null,
-    mediaGate, stopGate, statusGate, admissionGate };
-  // Playwright fulfill buffers entire responses. Use a real HTTP stream so native
-  // EventSource receives pushes and reconnects without a test-side polling timer.
-  const observers = new Set();
-  fixture.eventReads = [];
-  const send = response => {
-    if (fixture.timings) response.write(`event: timing\ndata: ${JSON.stringify({ from: 0, timings: fixture.timings })}\n\n`);
-    response.write(`event: status\ndata: ${JSON.stringify(fixture.status)}\n\n`);
-    if (["ready", "error", "stopped"].includes(fixture.status.state)) response.end();
+self.addEventListener("message", (event) => {
+  const msg = event.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "preload") {
+    void fetch("/__mock_tts/preload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(msg),
+    }).then(() => {
+      self.postMessage({ type: "progress", bundle: msg.bundle, voice: msg.voice, stage: "ready", percent: 100 });
+    }).catch(() => {});
+    return;
+  }
+  if (msg.type === "stop") {
+    const stopped = activeRunId;
+    activeRunId = 0;
+    pollAbort?.abort();
+    pollAbort = null;
+    void fetch("/__mock_tts/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ runId: stopped }),
+    }).catch(() => {});
+    return;
+  }
+  if (msg.type !== "start") return;
+  const runId = msg.runId;
+  activeRunId = runId;
+  pollAbort?.abort();
+  const controller = new AbortController();
+  pollAbort = controller;
+  void (async () => {
+    try {
+      const startRes = await fetch("/__mock_tts/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(msg),
+        signal: controller.signal,
+      });
+      if (!startRes.ok) return;
+      while (activeRunId === runId && !controller.signal.aborted) {
+        const res = await fetch(\`/__mock_tts/next?runId=\${encodeURIComponent(runId)}\`, { signal: controller.signal });
+        if (!res.ok) break;
+        const cmd = await res.json();
+        if (activeRunId !== runId || controller.signal.aborted) break;
+        if (!cmd || cmd.type === "noop") continue;
+        if (cmd.type === "end-loop") break;
+        if (cmd.type === "audio") {
+          const sampleRate = cmd.sampleRate || 24000;
+          const count = Math.max(1, Math.round(sampleRate * (cmd.durationSeconds || 1)));
+          const samples = new Float32Array(count);
+          for (let i = 0; i < count; i++) {
+            samples[i] = 0.04 * Math.sin((2 * Math.PI * 220 * i) / sampleRate);
+          }
+          self.postMessage(
+            { type: "audio", runId, chunkIndex: cmd.chunkIndex ?? 0, samples: samples.buffer, sampleRate, durationSeconds: count / sampleRate },
+            [samples.buffer],
+          );
+          continue;
+        }
+        self.postMessage({ ...cmd, runId });
+        if (cmd.type === "done" || cmd.type === "error") break;
+      }
+    } catch {
+      /* Aborted on stop or page teardown. */
+    }
+  })();
+});
+`;
+
+export async function mockNarration(page, {
+  seconds = 12,
+  state = "ready",
+  generated = 1,
+  total = 1,
+  mediaGate,
+  startGate,
+  sentences,
+  timings,
+  error = null,
+  progressSteps = [],
+  manual = false,
+} = {}) {
+  const queues = new Map();
+  const waiters = new Map();
+  const stoppedRuns = new Set();
+
+  const fixture = {
+    requests: [],
+    preloads: [],
+    stops: [],
+    runId: null,
+    seconds,
+    state,
+    generated,
+    total,
+    sentences,
+    timings,
+    mediaGate,
+    startGate,
+    error,
+    progressSteps,
+    manual,
   };
-  const publish = () => { for (const response of observers) if (!response.writableEnded) send(response); };
-  let snapshot;
-  Object.defineProperty(fixture, "status", {
-    get: () => snapshot,
-    set: value => {
-      snapshot = new Proxy(value, { set(target, key, next) { target[key] = next; publish(); return true; } });
-      publish();
-    },
-  });
-  fixture.status = { state, generated, total, warming };
-  fixture.disconnectStatus = () => { for (const response of observers) response.destroy(); };
-  const eventServer = createServer(async (request, response) => {
-    const id = request.url.split("/")[3];
-    fixture.eventReads.push(id);
-    if (fixture.statusGate) await fixture.statusGate.promise;
-    if (response.destroyed) return;
-    response.setHeader("Access-Control-Allow-Origin", "*");
-    if (!fixture.sessions.has(id) || fixture.statusCode !== 200) {
-      response.writeHead(fixture.sessions.has(id) ? fixture.statusCode : 404, { "Content-Type": "application/json" });
-      return response.end(JSON.stringify({ error: "Synthetic recording expired" }));
+
+  const ensureQueue = (runId) => {
+    if (!queues.has(runId)) queues.set(runId, []);
+    return queues.get(runId);
+  };
+
+  const push = (cmd, runId = fixture.runId) => {
+    if (runId == null) return;
+    const waiting = waiters.get(runId);
+    if (waiting && waiting.length > 0) {
+      const resolve = waiting.shift();
+      resolve(cmd);
+      return;
     }
-    response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
-    observers.add(response);
-    response.on("close", () => observers.delete(response));
-    send(response);
-  }).listen(0, "127.0.0.1");
-  await once(eventServer, "listening");
-  page.on("close", () => { eventServer.closeAllConnections(); eventServer.close(); });
-  const body = syntheticWav(seconds);
-  await page.route("**/api/streaming{,/**}", async (route) => {
+    ensureQueue(runId).push(cmd);
+  };
+
+  const pull = (runId) => {
+    const queue = ensureQueue(runId);
+    if (queue.length > 0) return Promise.resolve(queue.shift());
+    if (stoppedRuns.has(runId)) return Promise.resolve({ type: "end-loop" });
+    return new Promise((resolve) => {
+      if (!waiters.has(runId)) waiters.set(runId, []);
+      waiters.get(runId).push(resolve);
+    });
+  };
+
+  const cancelRun = (runId) => {
+    stoppedRuns.add(runId);
+    const waiting = waiters.get(runId);
+    if (waiting) {
+      waiters.delete(runId);
+      for (const resolve of waiting) resolve({ type: "end-loop" });
+    }
+  };
+
+  fixture.push = push;
+  fixture.pushProgress = (stage, percent = null, runId = fixture.runId) =>
+    push({ type: "progress", bundle: "english", voice: "jane", stage, percent }, runId);
+  fixture.pushPlan = (planSentences, totalChunks = fixture.total, runId = fixture.runId) =>
+    push({ type: "plan", sentences: planSentences, totalChunks }, runId);
+  fixture.pushAudio = (durationSeconds = 1.5, chunkIndex = 0, runId = fixture.runId) =>
+    push({ type: "audio", chunkIndex, durationSeconds, sampleRate: 24000 }, runId);
+  fixture.pushChunkDone = ({ completed, total: totalChunks = fixture.total, from = 0, timings: chunkTimings = [] }, runId = fixture.runId) =>
+    push({ type: "chunk-done", chunkIndex: Math.max(0, completed - 1), completed, total: totalChunks, from, timings: chunkTimings }, runId);
+  fixture.finish = (runId = fixture.runId) => push({ type: "done" }, runId);
+  fixture.fail = (message, runId = fixture.runId) => push({ type: "error", error: message }, runId);
+
+  page.on("close", () => {
+    for (const runId of waiters.keys()) cancelRun(runId);
+  });
+
+  await page.route(
+    (url) => !url.searchParams.has("url") && /\/tts-worker\.mjs$|\/assets\/tts-worker-[^/]+\.js$/.test(url.pathname),
+    (route) => route.fulfill({
+      status: 200,
+      headers: {
+        "Content-Type": "text/javascript",
+        "Content-Security-Policy": contentSecurityPolicy,
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "X-Content-Type-Options": "nosniff",
+      },
+      body: syntheticWorkerSource,
+    }),
+  );
+
+  await page.route(
+    (url) => !url.searchParams.has("url") && /\/mimi-worker\.mjs$|\/assets\/mimi-worker-[^/]+\.js$/.test(url.pathname),
+    (route) => route.fulfill({
+      status: 200,
+      headers: {
+        "Content-Type": "text/javascript",
+        "Content-Security-Policy": contentSecurityPolicy,
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "X-Content-Type-Options": "nosniff",
+      },
+      body: "self.addEventListener('message', () => {});",
+    }),
+  );
+
+  await page.route("**/__mock_tts/**", async (route) => {
     const request = route.request();
-    const path = new URL(request.url()).pathname;
-    if (path === "/api/streaming" && request.method() === "POST") {
-      const content = request.postDataJSON();
-      fixture.requests.push(content);
-      if (fixture.admissionGate) await fixture.admissionGate.promise;
-      if (fixture.admissionError) return route.fulfill({ status: 502, json: { error: fixture.admissionError } });
-      const id = randomUUID();
-      fixture.sessions.set(id, content);
-      fixture.id = id;
-      return route.fulfill({ status: 201, json: { id, ...(fixture.sentences ? { sentences: fixture.sentences } : {}) } });
+    const url = new URL(request.url());
+    const action = url.pathname.slice("/__mock_tts/".length);
+
+    if (action === "preload") {
+      fixture.preloads.push(request.postDataJSON());
+      return route.fulfill({ json: { ok: true } });
     }
-    const [, id, action] = path.match(/^\/api\/streaming\/([^/]+)\/(status|events|content|audio|stop)$/) || [];
-    if (action === "events") return route.continue({ url: `http://127.0.0.1:${eventServer.address().port}${path}` });
-    if (!id || !fixture.sessions.has(id)) return route.fulfill({ status: 404, json: { error: "Synthetic recording expired" } });
-    if (action === "status") {
-      fixture.statusReads.push(id);
-      if (fixture.statusGate) await fixture.statusGate.promise;
-      return route.fulfill({ status: fixture.statusCode, json: fixture.status });
-    }
-    if (action === "content") {
-      fixture.contentReads.push(id);
-      return route.fulfill({ json: { ...fixture.sessions.get(id),
-        ...(fixture.sentences ? { sentences: fixture.sentences, timings: fixture.timings } : {}) } });
-    }
+
     if (action === "stop") {
-      fixture.stops.push(id);
-      if (fixture.stopGate) await fixture.stopGate.promise;
-      return route.fulfill({ json: { stopped: true } });
+      const payload = request.postDataJSON();
+      fixture.stops.push(payload.runId);
+      cancelRun(payload.runId);
+      return route.fulfill({ json: { ok: true } });
     }
-    fixture.mediaReads.push(id);
-    if (fixture.mediaGate) await fixture.mediaGate.promise;
-    // Range support matters for completed-file recovery seeks.
-    const range = request.headers().range?.match(/^bytes=(\d+)-(\d*)$/);
-    const start = range ? Number(range[1]) : 0;
-    const end = range?.[2] ? Math.min(Number(range[2]), body.length - 1) : body.length - 1;
-    return route.fulfill({ status: range ? 206 : 200, contentType: "audio/wav",
-      headers: { "Accept-Ranges": "bytes", ...(range ? { "Content-Range": `bytes ${start}-${end}/${body.length}` } : {}) },
-      body: body.subarray(start, end + 1) });
+
+    if (action === "start") {
+      const payload = request.postDataJSON();
+      const runId = payload.runId;
+      fixture.runId = runId;
+      fixture.requests.push(payload);
+      if (fixture.startGate) await fixture.startGate.promise;
+      if (stoppedRuns.has(runId)) return route.fulfill({ json: { ok: false } });
+
+      if (!fixture.manual) {
+        for (const step of fixture.progressSteps) {
+          push({ type: "progress", bundle: payload.bundle || "english", voice: payload.voice || "jane", stage: step.stage, percent: step.percent ?? null }, runId);
+        }
+        if (fixture.error) {
+          push({ type: "error", error: fixture.error }, runId);
+        } else {
+          const planSentences = fixture.sentences || [[0, payload.text.length]];
+          push({ type: "plan", sentences: planSentences, totalChunks: fixture.total }, runId);
+          void (async () => {
+            if (fixture.mediaGate) await fixture.mediaGate.promise;
+            if (stoppedRuns.has(runId)) return;
+            if (fixture.error) {
+              push({ type: "error", error: fixture.error }, runId);
+              return;
+            }
+            const audioSeconds = typeof fixture.seconds === "function" ? fixture.seconds(fixture.requests.length, payload) : fixture.seconds;
+            if (audioSeconds > 0) {
+              push({ type: "audio", chunkIndex: payload.startChunk || 0, durationSeconds: audioSeconds, sampleRate: 24000 }, runId);
+            }
+            const chunkTimings = fixture.timings || [[0, audioSeconds]];
+            push({
+              type: "chunk-done",
+              chunkIndex: Math.max(0, fixture.generated - 1),
+              completed: fixture.generated,
+              total: fixture.total,
+              from: 0,
+              timings: chunkTimings,
+            }, runId);
+            if (fixture.state === "ready") {
+              push({ type: "done" }, runId);
+            }
+          })();
+        }
+      }
+      return route.fulfill({ json: { ok: true } });
+    }
+
+    if (action === "next") {
+      const runId = Number(url.searchParams.get("runId"));
+      const cmd = await pull(runId);
+      return route.fulfill({ json: cmd }).catch(() => {});
+    }
+
+    return route.fulfill({ status: 404, json: { error: "Unknown mock TTS route" } });
   });
+
   return fixture;
 }
 
@@ -126,15 +280,9 @@ export async function startPasted(page, text = "SYNTHETIC/UI-only narration fixt
   await page.locator("#read-start").click();
 }
 
-export const nativeTime = (page) => page.locator("#narration-audio").evaluate((audio) => audio.currentTime);
 export const bookmark = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), BOOKMARK_KEY);
-
-export async function finishNativeFixture(page) {
-  await page.locator("#narration-audio").evaluate((audio) => { audio.currentTime = audio.duration - 0.15; });
+export const parseSeconds = (text) => Number.parseFloat(String(text).replace(/[^0-9.]/g, ""));
+export async function finishSynthetic(page, fixture, runId) {
+  fixture.finish(runId);
   await expect(page.locator("#status")).toHaveText("Finished");
-}
-
-// Explicit synthetic media events test UI transitions, not actual stream starvation.
-export async function mediaEvent(page, name) {
-  await page.locator("#narration-audio").evaluate((audio, event) => audio.dispatchEvent(new Event(event)), name);
 }

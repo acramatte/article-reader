@@ -1,24 +1,20 @@
 import { test, expect } from "./csp-fixture.mjs";
+import { mockNarration } from "./narration-fixture.mjs";
 
 const articleText = "Listening should be simple. All the controls belong together, so you can pause, continue where you left off, or stop and start again from the beginning.";
 
 test("URL auto-start, pause/resume, Stop → Read again generates the editor text without refetching", async ({ page }) => {
   let extractions = 0;
-  const requests = [];
-  // Extraction fixture only: speech still uses the actual backend and Pocket TTS.
+  // Extraction fixture only: speech still uses the actual in-browser Pocket TTS engine.
   await page.route("**/api/article", (route) => {
     extractions++;
     return route.fulfill({ json: { title: "A simpler listening space", byline: "Reader fixture", url: "https://example.com/article", text: articleText } });
-  });
-  await page.route("**/api/streaming", (route) => {
-    requests.push(route.request().postDataJSON());
-    return route.continue();
   });
   await page.goto("/");
   await expect(page.locator("#workspace")).toBeHidden();
   await page.getByLabel("Webpage URL").fill("https://example.com/article");
   await page.getByLabel("Webpage URL").press("Enter");
-  await expect(page.locator("#status")).toHaveText("Playing", { timeout: 60_000 });
+  await expect(page.locator("#status")).toHaveText("Playing", { timeout: 120_000 });
   await expect(page.locator("#text")).toHaveValue(articleText);
   await expect(page.locator("#paste-fallback")).toBeDisabled();
   await expect(page.getByRole("group", { name: "Playback controls" }).getByRole("button")).toHaveCount(3);
@@ -27,10 +23,8 @@ test("URL auto-start, pause/resume, Stop → Read again generates the editor tex
   await page.keyboard.press("Enter");
   await expect(page.locator("#status")).toHaveText("Paused");
   await expect(page.locator("#pause")).toHaveText("Resume");
-  expect(requests).toHaveLength(1);
   await page.keyboard.press("Space");
   await expect(page.locator("#status")).toHaveText("Playing");
-  expect(requests).toHaveLength(1);
   await page.locator("#stop").focus();
   await page.keyboard.press("Enter");
   await expect(page.locator("#read-start")).toBeFocused();
@@ -41,20 +35,19 @@ test("URL auto-start, pause/resume, Stop → Read again generates the editor tex
   await page.keyboard.press("Enter");
   await expect(page.locator("#status")).toHaveText("Playing", { timeout: 60_000 });
   expect(extractions).toBe(1);
-  expect(requests).toHaveLength(2);
-  expect(requests[1]).toEqual(requests[0]);
   await page.locator("#stop").click();
   await expect(page.locator("#status")).toHaveText("Stopped");
   const edited = "Edited text is used for the next narration, rather than saved audio.";
   await page.locator("#editor-summary").click();
   await page.locator("#text").fill(edited);
   await page.locator("#read-start").click();
-  await expect(page.locator("#status")).toHaveText("Finished", { timeout: 30_000 });
-  expect(requests[2].text).toBe(edited);
+  await expect(page.locator("#status")).toHaveText("Finished", { timeout: 60_000 });
+  await expect(page.locator("#article-body")).toHaveText(edited);
   expect(extractions).toBe(1);
 });
 
 test("URL-first landing, fallback and compact settings are keyboard reachable at desktop/mobile widths", async ({ page }) => {
+  await mockNarration(page);
   for (const width of [1280, 390, 320]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/");
@@ -88,9 +81,9 @@ test("URL-first landing, fallback and compact settings are keyboard reachable at
     await page.keyboard.press("Enter");
     await page.keyboard.press("Tab");
     await expect(page.locator("#voice")).toBeFocused();
-    await page.locator("#voice").selectOption("bill_boerst");
+    await page.locator("#voice").selectOption("michael");
     await page.locator("#speed").selectOption("1.2");
-    await expect(page.locator("#settings-summary")).toHaveText("Bill Boerst · 1.2×");
+    await expect(page.locator("#settings-summary")).toHaveText("Michael · 1.2×");
     await page.locator("#text").fill("Pasted text is a fallback, not an extracted article.");
     await expect(page.locator("#read-start")).toHaveText("Read text");
     await expect(page.locator("#article-panel")).toBeHidden();
@@ -101,6 +94,7 @@ test("URL-first landing, fallback and compact settings are keyboard reachable at
 });
 
 test("listening card keeps its responsive width when playback details are toggled", async ({ page }) => {
+  await mockNarration(page);
   await page.route("**/api/article", (route) => route.abort());
   for (const width of [1280, 390, 320]) {
     await page.setViewportSize({ width, height: 900 });
@@ -122,6 +116,7 @@ test("listening card keeps its responsive width when playback details are toggle
 });
 
 test("Stop during URL extraction cancels the pending article and keeps URL retry discoverable", async ({ page }) => {
+  await mockNarration(page);
   let release;
   const pending = new Promise((resolve) => { release = resolve; });
   await page.route("**/api/article", async (route) => {

@@ -1,10 +1,11 @@
 import { test, expect } from "./csp-fixture.mjs";
-import { mockNarration, mediaEvent, finishNativeFixture } from "./narration-fixture.mjs";
+import { mockNarration } from "./narration-fixture.mjs";
 
 for (const width of [1280, 390, 320]) {
   test(`equalizer animates only during playback, without status mutations: ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
-    await mockNarration(page); // SYNTHETIC/UI-only native media.
+    // Second run is short so it finishes naturally and hides the equalizer.
+    await mockNarration(page, { seconds: (run) => (run === 2 ? 0.35 : 12) });
     await page.goto("/");
     const equalizer = page.locator(".status-equalizer");
     await expect(equalizer).toBeHidden();
@@ -141,34 +142,38 @@ for (const width of [1280, 390, 320]) {
     await expect(equalizer).toBeHidden();
     await page.locator("#read-start").click();
     await expect(equalizer).toBeVisible();
-    await finishNativeFixture(page);
+    await expect(page.locator("#status")).toHaveText("Finished");
     await expect(equalizer).toBeHidden();
   });
 }
 
-test("synthetic media waiting/playing events toggle the equalizer; server error clears it (UI-only)", async ({ page }) => {
-  const fixture = await mockNarration(page, { state: "generating", generated: 1, total: 3 });
+test("real BrowserPlayer underrun buffering toggles the equalizer; worker error clears it (UI-only)", async ({ page }) => {
+  const fixture = await mockNarration(page, { manual: true, total: 3 });
+  const text = "This sentence provides enough text to require multiple audio chunks. ".repeat(70);
   await page.goto("/");
   await page.locator("#paste-fallback").click();
-  await page.locator("#text").fill("This sentence provides enough text to require multiple audio chunks. ".repeat(70));
+  await page.locator("#text").fill(text);
   await page.locator("#read-start").click();
+  await expect.poll(() => fixture.runId).not.toBeNull();
+  fixture.pushPlan([[0, text.length]], 3);
+  fixture.pushAudio(0.95, 0);
+  fixture.pushChunkDone({ completed: 1, total: 3, from: 0, timings: [[0, 0.95]] });
   await expect(page.locator("#status")).toHaveText("Playing");
   await expect(page.locator(".status-equalizer")).toBeVisible();
-  await mediaEvent(page, "waiting");
-  await expect(page.locator("#status")).toHaveText("Buffering…");
+  await expect(page.locator("#status")).toHaveText("Buffering…", { timeout: 5000 });
   await expect(page.locator("#underruns")).toHaveText("1");
   await expect(page.locator(".status-equalizer")).toBeHidden();
   await page.locator("#pause").click();
-  fixture.status.generated = 2; // Server preparation continues while native playback is paused.
+  fixture.pushChunkDone({ completed: 2, total: 3, from: 0, timings: [[0, 1.5]] });
   await expect(page.locator("#progress")).toHaveText("2 / 3");
   await expect(page.locator("#first-audio")).not.toHaveText("—");
   await expect(page.locator(".status-equalizer")).toBeVisible();
   await expect(page.locator("#status")).toHaveClass("is-paused");
   await page.locator("#pause").click();
-  await mediaEvent(page, "playing");
+  fixture.pushAudio(2.0, 1);
   await expect(page.locator("#status")).toHaveText("Playing");
   await expect(page.locator(".status-equalizer")).toBeVisible();
-  fixture.status = { ...fixture.status, state: "error", error: "Deliberate synthesis error fixture" };
+  fixture.fail("Deliberate synthesis error fixture");
   await expect(page.locator("#status")).toContainText("Deliberate synthesis error fixture");
   await expect(page.locator(".status-equalizer")).toBeHidden();
   await expect(page.locator("#status")).not.toHaveClass(/is-playing|is-busy/);

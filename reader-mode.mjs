@@ -34,13 +34,10 @@ export function controls({ mode, hasRead, ready }, active) {
 
 // activity: [status text, indicator]
 const STATUS = {
-  connection: ["Reconnecting to your recording…", "paused"],
-  generation: ["Recording is still generating. Waiting to restore the saved position…", "paused"],
-  position: ["Restoring your saved position…", "paused"],
   gesture: ["Tap Resume to start audio.", "paused"],
   ready: ["Saved recording ready. Press Resume.", "paused"],
   paused: ["Paused", "paused"],
-  warming: ["Speech engine is waking up…", "busy"],
+  loadingModel: ["Loading voice model…", "busy"],
   buffering: ["Buffering…", null],
   fetching: ["Fetching and extracting article…", "busy"],
   loading: ["Preparing narration…", "busy"],
@@ -52,25 +49,28 @@ const STATUS = {
   error: ["Could not read article", null],
 };
 
-// Most specific first: a recovering player also reports itself paused, and a paused one reports the state it resumes to.
+// Most specific first: a paused player reports the state it resumes to.
 function activity(mode, update) {
-  if (update.recovering) return update.recoveryPhase;
   if (update.needsGesture) return "gesture";
   if (update.paused) return update.recovered && update.firstAudioSeconds === null ? "ready" : "paused";
-  if (update.warming) return "warming";
+  if (update.loadingModel) return "loadingModel";
   if (update.state === "playing" && update.bufferedSeconds < 0.05) return "buffering";
   if (update.state === "loading" && (mode === "fetching" || mode === "article")) return "fetching";
   return update.state;
 }
 
 export function status(mode, update) {
-  const [text, indicator] = STATUS[activity(mode, update)];
+  const kind = activity(mode, update);
+  const [baseText, indicator] = STATUS[kind];
+  const text = kind === "loadingModel" && update.downloadPercent != null
+    ? `Downloading voice model (${update.downloadPercent}%)…`
+    : baseText;
   const active = isActive(update);
   return {
     text: update.error ? `${text}: ${update.error}` : text,
     indicator: update.error ? null : indicator,
     pauseLabel: update.paused ? "Resume" : "Pause",
-    canPause: active && !["loading", "stopping"].includes(update.state) && !update.recovering,
+    canPause: active && !["loading", "stopping"].includes(update.state),
     canStop: active && update.state !== "stopping",
   };
 }

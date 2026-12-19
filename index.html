@@ -60,7 +60,7 @@
         <div><dt>First playback</dt><dd id="first-audio">—</dd></div>
         <div><dt>Buffer underruns</dt><dd id="underruns">0</dd></div>
       </dl>
-      <p class="hint">Audio streams while the server prepares the article. After a reload, use Resume to recover your saved recording and position.</p>
+      <p class="hint">Audio is generated directly in your browser. Voices download once and stay cached locally.</p>
     </details>
   </section>
   <div id="workspace" hidden>
@@ -77,9 +77,8 @@
       <p class="hint">Stop to edit. Then use Read again in the listening card to generate narration from the beginning.</p>
     </details>
   </div>
-  <audio id="narration-audio" preload="none" hidden></audio>
+  <audio id="narration-audio" preload="none" loop hidden></audio>
   <p id="recovery-note" role="status" hidden></p>
-  <button id="reconnect" class="secondary" type="button" hidden>Retry connection</button>
   <footer>© 2026 Alexis Cramatte</footer>
   </main>
   <script type="module" src="/main.js"></script>

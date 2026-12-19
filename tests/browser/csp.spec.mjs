@@ -28,11 +28,36 @@ test("an innerHTML assignment with a string is blocked and reported (negative co
       return { threw: `${error.name}: ${error.message}`, applied: target.innerHTML };
     }
   });
-  // trusted-types 'none' allows no policy, so no TrustedHTML can exist: the assignment must throw
-  // before any markup is parsed, and the fixture must report the violation like any other.
+  // trusted-types tts-worker allows only the tts-worker policy (createScriptURL only, no createHTML),
+  // so no TrustedHTML can exist: the assignment must throw before markup is parsed, and report a violation.
   expect(control.threw).toMatch(/^TypeError: .*requires 'TrustedHTML' assignment\.$/);
   expect(control.applied).toBe("");
   await expect.poll(() => context.cspViolations.length).toBeGreaterThan(0);
   expect(context.cspViolations[0]).toMatch(/^require-trusted-types-for blocked trusted-types-sink/);
+  context.cspViolations.length = 0; // Expected here; every other test must finish with none.
+});
+
+test("cross-origin workers and unauthorized Trusted Types policies are blocked and reported", async ({ page, context }) => {
+  await page.goto("/");
+  const result = await page.evaluate(() => {
+    let workerError = null;
+    try {
+      new Worker("https://example.com/evil.js", { type: "module" });
+    } catch (error) {
+      workerError = `${error.name}: ${error.message}`;
+    }
+    let policyError = null;
+    try {
+      trustedTypes.createPolicy("other", { createScriptURL: (url) => url });
+    } catch (error) {
+      policyError = `${error.name}: ${error.message}`;
+    }
+    return { workerError, policyError };
+  });
+  expect(result.workerError).toMatch(/^TypeError: .*TrustedScriptURL/);
+  expect(result.policyError).toMatch(/^TypeError: .*other/);
+  await expect.poll(() => context.cspViolations.length).toBeGreaterThanOrEqual(2);
+  expect(context.cspViolations.some((v) => v.startsWith("require-trusted-types-for blocked trusted-types-sink"))).toBe(true);
+  expect(context.cspViolations.some((v) => v.startsWith("trusted-types blocked trusted-types-policy"))).toBe(true);
   context.cspViolations.length = 0; // Expected here; every other test must finish with none.
 });

@@ -13,9 +13,9 @@ for (const [width, reducedMotion] of [[1280, "no-preference"], [390, "no-prefere
       await pending;
       await route.fulfill({ json: article });
     });
-    // SYNTHETIC/UI-only startup status; no claim about provider retries.
+    // SYNTHETIC/UI-only startup status; no claim about real model download speed.
     const mediaGate = deferred();
-    await mockNarration(page, { state: "generating", generated: 0, warming: true, mediaGate });
+    await mockNarration(page, { state: "generating", generated: 0, mediaGate });
     await page.goto("/");
     await page.locator("#url").fill(article.url);
     // Enter cannot submit until the voice catalog loads and enables Read.
@@ -104,7 +104,7 @@ for (const [width, reducedMotion] of [[1280, "no-preference"], [390, "no-prefere
 test("extraction error keeps the landing intact and offers a keyboard-accessible manual fallback", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.route("**/api/article", (route) => route.fulfill({ status: 422, json: { error: "No readable article found on this page." } }));
-  await page.route("**/api/streaming", (route) => route.fulfill({ status: 502, json: { error: "Deliberate speech error fixture" } }));
+  await mockNarration(page, { error: "Deliberate speech error fixture" });
   await page.goto("/");
   await page.locator("#url").fill(article.url);
   await page.locator("#read-url").click();
