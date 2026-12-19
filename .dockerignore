@@ -1,4 +1,4 @@
-# Allowlist: never send credentials, Python models, or local environments to the builder.
+# Allowlist: never send credentials, tests, or local environments to the builder.
 **
 !Dockerfile
 !package.json
@@ -11,18 +11,22 @@
 !chunks.mjs
 !speech-text.mjs
 !number-words.mjs
-!tts-client.mjs
 !vite.config.js
 !csp.mjs
 !server.mjs
+!model-assets.mjs
+!tts-catalog.mjs
+!tts-engine.mjs
+!tts-worker.mjs
+!mimi-worker.mjs
+!sentencepiece.mjs
+!pocket-tts-binary.mjs
+!time-stretch.mjs
+!model-cache.mjs
 !article.mjs
 !isolate.mjs
 !isolated-worker.mjs
 !errors.mjs
-!streaming-server.mjs
-!streaming.mjs
-!streaming-api.mjs
-!tts-provider.mjs
 !reader-mode.mjs
-!stream-player.mjs
+!browser-player.mjs
 !narration-highlight.mjs

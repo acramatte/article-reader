@@ -12,8 +12,7 @@ const types = ["feat", "fix", "refactor", "docs", "test", "chore"];
 
 // The backend fetches and parses untrusted URLs and HTML: the SSRF filter, parsing isolation, the CSP and
 // host allowlist, and the resource caps live in these modules, and every change to them comes with a test.
-export const guarded = ["article.mjs", "isolate.mjs", "isolated-worker.mjs", "csp.mjs", "server.mjs",
-  "streaming-api.mjs", "streaming.mjs", "tts-provider.mjs"];
+export const guarded = ["article.mjs", "isolate.mjs", "isolated-worker.mjs", "csp.mjs", "server.mjs", "model-assets.mjs"];
 
 export function commitProblems(message, files = []) {
   const problems = [];

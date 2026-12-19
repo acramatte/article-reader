@@ -4,14 +4,10 @@ import { mockNarration, startPasted } from "./narration-fixture.mjs";
 for (const width of [1280, 390, 320]) {
   test(`idle voice disclosure is compact, keyboard accessible and synchronized: ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
-    let speech;
     await page.route("**/api/article", (route) => route.fulfill({ json: {
       title: "Selected settings", byline: "", url: "https://example.com/article", text: "Read with my selected voice and speed.",
     } }));
-    await page.route("**/api/streaming", (route) => {
-      speech = route.request().postDataJSON();
-      return route.fulfill({ status: 502, json: { error: "Settings speech error fixture" } });
-    });
+    const fixture = await mockNarration(page, { error: "Settings speech error fixture" });
     await page.goto("/");
     await expect(page.locator("#url")).toHaveAttribute("placeholder", width <= 520 ? "Paste a link…" : "Paste an article link…");
     const summary = page.locator("#voice-settings summary");
@@ -44,20 +40,20 @@ for (const width of [1280, 390, 320]) {
     const form = await page.locator("#url-form").boundingBox();
     expect(panel.y).toBeGreaterThanOrEqual(trigger.y + trigger.height);
     expect(panel.width).toBeCloseTo(form.width, 0);
-    await page.locator("#voice").selectOption("bill_boerst");
+    await page.locator("#voice").selectOption("michael");
     await page.keyboard.press("Tab");
     await expect(page.locator("#speed")).toBeFocused();
     await page.locator("#speed").selectOption("1.5");
-    await expect(summary).toHaveText("Bill Boerst · 1.5×");
-    await expect(summary).toHaveAccessibleName("Voice and speed: Bill Boerst · 1.5×");
+    await expect(summary).toHaveText("Michael · 1.5×");
+    await expect(summary).toHaveAccessibleName("Voice and speed: Michael · 1.5×");
     await expect(page.locator("#listening-card")).toBeHidden();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: test.info().outputPath(`settings-expanded-${width}.png`), fullPage: true });
     await summary.focus();
     await page.keyboard.press("Space");
     await expect(page.locator("#voice")).toBeHidden();
-    await expect(summary).toHaveText("Bill Boerst · 1.5×");
-    await expect(summary).toHaveAccessibleName("Voice and speed: Bill Boerst · 1.5×");
+    await expect(summary).toHaveText("Michael · 1.5×");
+    await expect(summary).toHaveAccessibleName("Voice and speed: Michael · 1.5×");
     await page.screenshot({ path: test.info().outputPath(`settings-collapsed-${width}.png`), fullPage: true });
     await page.locator("#url").fill("https://example.com/article");
     await page.locator("#read-url").click();
@@ -65,9 +61,9 @@ for (const width of [1280, 390, 320]) {
     await expect(page.locator("#listening-card")).toBeVisible();
     await expect(page.locator("#read-start")).toBeEnabled();
     await expect(page.locator("#fallback-advice")).toBeHidden();
-    await expect(summary).toHaveText("Bill Boerst · 1.5×");
-    await expect(summary).toHaveAccessibleName("Voice and speed: Bill Boerst · 1.5×");
-    expect(speech).toMatchObject({ voice: "bill_boerst", speed: 1.5 });
+    await expect(summary).toHaveText("Michael · 1.5×");
+    await expect(summary).toHaveAccessibleName("Voice and speed: Michael · 1.5×");
+    expect(fixture.requests[0]).toMatchObject({ voice: "michael", speed: 1.5 });
   });
 }
 
@@ -91,26 +87,50 @@ test("URL placeholder follows viewport changes without replacing the focused inp
 for (const failure of ["unsupported", "playback"]) {
   test(`pre-session ${failure} audio error reveals visible feedback without playback`, async ({ page }) => {
     await page.addInitScript((mode) => {
-      if (mode === "unsupported") HTMLMediaElement.prototype.canPlayType = () => "";
-      else HTMLMediaElement.prototype.play = () => Promise.reject(new Error("Audio device unavailable fixture"));
+      if (mode === "unsupported") {
+        delete window.AudioContext;
+        delete window.webkitAudioContext;
+      } else {
+        Object.defineProperty(AudioContext.prototype, "state", {
+          configurable: true,
+          get: () => "suspended",
+        });
+        AudioContext.prototype.resume = () => Promise.reject(new Error("Audio device unavailable fixture"));
+      }
     }, failure);
     const fixture = await mockNarration(page);
     await startPasted(page);
     await expect(page.locator("#listening-card")).toBeVisible();
-    await expect(page.locator("#status")).toContainText(failure === "unsupported" ? "does not support MP3 audio playback" : "Audio device unavailable fixture");
+    await expect(page.locator("#status")).toContainText(
+      failure === "unsupported" ? "does not support Web Audio playback" : "Audio device unavailable fixture",
+    );
     await expect(page.locator("#read-url")).toBeEnabled();
     expect(fixture.requests).toHaveLength(failure === "unsupported" ? 0 : 1);
   });
 }
 
-test("native autoplay denial exposes explicit Resume without regenerating speech (SYNTHETIC/UI-only)", async ({ page }) => {
+test("Web Audio autoplay denial exposes explicit Resume without regenerating speech (SYNTHETIC/UI-only)", async ({ page }) => {
   await page.addInitScript(() => {
-    const play = HTMLMediaElement.prototype.play;
-    let denied = false;
-    HTMLMediaElement.prototype.play = function () {
-      if (!denied) { denied = true; return Promise.reject(new DOMException("Gesture needed", "NotAllowedError")); }
-      return play.call(this);
+    let allowResume = false;
+    const realResume = AudioContext.prototype.resume;
+    const stateDesc = Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, "state");
+    Object.defineProperty(AudioContext.prototype, "state", {
+      configurable: true,
+      get() {
+        return allowResume ? stateDesc.get.call(this) : "suspended";
+      },
+    });
+    AudioContext.prototype.resume = function () {
+      if (!allowResume) {
+        return Promise.reject(new DOMException("Gesture needed", "NotAllowedError"));
+      }
+      return realResume.call(this);
     };
+    document.addEventListener("click", (event) => {
+      if (event.target instanceof Element && event.target.closest("#pause")) {
+        allowResume = true;
+      }
+    }, true);
   });
   const fixture = await mockNarration(page);
   await startPasted(page);
@@ -122,3 +142,15 @@ test("native autoplay denial exposes explicit Resume without regenerating speech
   await page.locator("#stop").click();
   await expect(page.locator("#status")).toHaveText("Stopped");
 });
+
+test("pasted text over 100,000 characters shows a clear limit message without starting narration", async ({ page }) => {
+  const fixture = await mockNarration(page);
+  await page.goto("/");
+  await page.locator("#paste-fallback").click();
+  await page.locator("#text").fill("a".repeat(100_001));
+  await page.locator("#read-start").click();
+  await expect(page.locator("#status")).toContainText("100,000");
+  await expect(page.locator("#read-start")).toBeEnabled();
+  expect(fixture.requests).toHaveLength(0);
+});
+

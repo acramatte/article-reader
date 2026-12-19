@@ -26,8 +26,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
-      - name: Install streaming test encoder
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Test application
         run: |
           npm ci --include=dev

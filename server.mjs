@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 import { fetchArticleHtml, readArticle } from "./article.mjs";
 import { userError } from "./errors.mjs";
 import { contentSecurityPolicy } from "./csp.mjs";
-import { speechProvider } from "./tts-provider.mjs";
-import { createStreamingApi } from "./streaming-api.mjs";
+import { createModelAssets } from "./model-assets.mjs";
+import { MAX_TEXT_CHARS, TTS_CATALOG } from "./tts-catalog.mjs";
 
 // User-facing errors are marked explicitly: an integer `status` property means the message is
 // safe to show (validation, extraction, bounded upstream rejections). Everything else is internal;
@@ -36,26 +36,31 @@ export function allowedHost(host, names) {
   return isIP(hostname.replace(/^\[|\]$/g, "")) !== 0 || hostname === "localhost" || names.includes(hostname);
 }
 
+const MIME_TYPES = {
+  ".html": "text/html",
+  ".js": "text/javascript",
+  ".mjs": "text/javascript",
+  ".css": "text/css",
+  ".svg": "image/svg+xml",
+  ".wasm": "application/wasm",
+  ".wav": "audio/wav",
+  ".json": "application/json",
+};
 
 export function createApp({
-  ttsEngine = process.env.TTS_ENGINE || "pocket",
-  ttsUrl = process.env.TTS_URL || "http://127.0.0.1:8000/tts",
-  ttsToken = process.env.TTS_TOKEN,
   fetchPage = fetchArticleHtml,
-  synthesize = fetch,
   staticDir = resolve("dist"),
-  synthesizeChunk,
-  rootRedirect,
-  experiment = false,
+  modelCacheDir,
+  modelUpstreamBase,
+  fetchModel,
   allowedHosts = (process.env.ALLOWED_HOSTS || "").split(",").map(name => name.trim().toLowerCase()).filter(Boolean),
   extraction = {},
-  ...streamingOptions
 } = {}) {
-  const provider = speechProvider({ ttsEngine, ttsUrl, ttsToken, synthesize });
-  // Voice ID → language, for sentence segmentation.
-  const voices = new Map(provider.config.voices.map(voice => [voice.id, voice.language]));
-  const streaming = createStreamingApi({ ...streamingOptions, voices,
-    synthesizeChunk: synthesizeChunk || provider.synthesizeChunk }, readJson);
+  const modelAssets = createModelAssets({
+    ...(modelCacheDir === undefined ? {} : { cacheDir: modelCacheDir }),
+    ...(modelUpstreamBase === undefined ? {} : { upstreamBase: modelUpstreamBase }),
+    ...(fetchModel === undefined ? {} : { fetchImpl: fetchModel }),
+  });
   // One extraction worker at a time: each may use a few hundred MB while parsing a page.
   let extracting = false;
   const server = http.createServer(async (request, response) => {
@@ -71,22 +76,16 @@ export function createApp({
         return json(403, { error: "This host name is not allowed. Add it to ALLOWED_HOSTS to serve it." });
       }
       const url = new URL(request.url, "http://localhost");
-      if (experiment) response.setHeader("X-Reader-Experiment", "continuous-mp3-v1");
-      if (request.method === "GET" && url.pathname === "/" && rootRedirect) {
-        response.writeHead(302, { Location: rootRedirect, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
-        return response.end();
-      }
-      if (["/streaming.html", "/streaming.css", "/streaming.js", "/streaming-state.js", "/tts-settings.js"].includes(url.pathname)) response.setHeader("Cache-Control", "no-store");
-      // No CORS access; recording reads are protected too, not just state-changing POSTs.
-      if (request.method === "POST" || url.pathname.startsWith("/api/streaming")) {
+      // No CORS access; protect POSTs and same-origin model fetches from cross-origin sites.
+      if (request.method === "POST" || url.pathname.startsWith("/api/models/")) {
         if (request.method === "POST" && !/^application\/json(?:;|$)/i.test(request.headers["content-type"] || "")) return json(415, { error: "JSON content type required." });
         const origin = request.headers.origin;
         if ((origin && new URL(origin).host !== request.headers.host) || request.headers["sec-fetch-site"] === "cross-site") {
           return json(403, { error: "Cross-origin requests are not allowed." });
         }
       }
-      if (await streaming.handle(url, request, response, json)) return;
-      if (request.method === "GET" && url.pathname === "/api/config") return json(200, { ...streaming.config, tts: provider.config });
+      if (await modelAssets.handle(url, request, response, json, controller.signal)) return;
+      if (request.method === "GET" && url.pathname === "/api/config") return json(200, { maxTextChars: MAX_TEXT_CHARS, tts: TTS_CATALOG });
       if (request.method === "POST" && url.pathname === "/api/article") {
         const body = await readJson(request);
         if (typeof body?.url !== "string") return json(400, { error: "A webpage URL is required." });
@@ -110,8 +109,15 @@ export function createApp({
       let content;
       try { content = await readFile(path); }
       catch (error) { if (error.code !== "ENOENT") throw error; throw userError("Not found. Run npm run build for the production UI.", 404); }
-      const type = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" }[extname(path)] || "application/octet-stream";
-      response.writeHead(200, { "Content-Type": type, "X-Content-Type-Options": "nosniff", "Content-Security-Policy": contentSecurityPolicy });
+      const type = MIME_TYPES[extname(path)] || "application/octet-stream";
+      const immutable = url.pathname.startsWith("/assets/") || url.pathname.startsWith("/ort/");
+      response.writeHead(200, {
+        "Content-Type": type,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": contentSecurityPolicy,
+        "Cross-Origin-Resource-Policy": "same-origin",
+        ...(immutable ? { "Cache-Control": "public, max-age=31536000, immutable" } : {}),
+      });
       response.end(content);
     } catch (error) {
       if (response.headersSent) return response.destroy();
@@ -125,30 +131,20 @@ export function createApp({
       json(400, { error: error.name === "TimeoutError" ? "The request timed out." : "The request could not be completed." });
     }
   });
-  server.narrations = streaming.narrations;
-  server.on("close", () => { void streaming.narrations.close(); });
   server.shutdown = () => shutdownServer(server);
   return server;
 }
 
 export function shutdownServer(server) {
-  return server.shutdownPromise ??= (async () => {
-    const engineClosed = server.narrations.close();
-    const connectionsClosed = new Promise(resolve => server.close(resolve));
+  return server.shutdownPromise ??= new Promise((resolve) => {
+    server.close(resolve);
     server.closeAllConnections();
-    await Promise.all([engineClosed, connectionsClosed]);
-  })();
+  });
 }
 
-// Listens once the spool is ready, so a spool too small for the configured limits fails startup
-// rather than the first narration.
 export function start(server, port, host, announce) {
   installShutdown(server);
-  server.narrations.ready().then(() => server.listen(port, host, announce), error => {
-    console.error(error.message);
-    process.exitCode = 1;
-    void server.shutdown();
-  });
+  server.listen(port, host, announce);
 }
 
 export function installShutdown(server) {

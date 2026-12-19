@@ -350,7 +350,10 @@ function unitEdits(text, language, edits) {
   const { to } = words[language];
   const fr = language === "fr";
   const amount = amountPattern(language);
-  const names = Object.keys(unitNames).sort((a, b) => b.length - a.length).map(RegExp.escape).join("|");
+  const escapeRegex = typeof RegExp.escape === "function"
+    ? RegExp.escape
+    : (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const names = Object.keys(unitNames).sort((a, b) => b.length - a.length).map(escapeRegex).join("|");
   const regex = new RegExp(String.raw`${before}(${amount})(?:${space}?[-–]${space}?(${amount}))?(${space}?)(${names})(?![\p{L}\p{N}_²/])`, "gu");
   for (const match of text.matchAll(regex)) {
     const [, first, second, gap, unit] = match;

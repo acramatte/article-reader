@@ -1,0 +1,324 @@
+import * as ort from "onnxruntime-web/wasm";
+import { parseMimiInit } from "./pocket-tts-binary.mjs";
+import { StreamingTimeStretch } from "./time-stretch.mjs";
+
+ort.env.wasm.wasmPaths = {
+  mjs: new URL("/ort/ort-wasm-simd-threaded.mjs", self.location.origin).href,
+};
+ort.env.wasm.proxy = false;
+ort.env.wasm.numThreads = 1;
+ort.env.logLevel = "error";
+
+const INTER_CHUNK_PAUSE_SECONDS = 0.14;
+const hasFloat16Array = typeof Float16Array === "function";
+
+// Zero-clamp macrotask yield so stop messages from the main thread run between decode batches
+// even though single-threaded WASM session.run() resolves in microtasks.
+const yieldChannel = new MessageChannel();
+let yieldResolvers = [];
+yieldChannel.port1.onmessage = () => {
+  const waiters = yieldResolvers;
+  yieldResolvers = [];
+  for (const resolve of waiters) resolve();
+};
+function yieldMacrotask() {
+  return new Promise((resolve) => {
+    yieldResolvers.push(resolve);
+    yieldChannel.port2.postMessage(null);
+  });
+}
+
+let mimiPort = null;
+let taskQueue = Promise.resolve();
+let ortInitialized = false;
+let latestLoadId = 0;
+let stoppedUpTo = 0;
+let activeRunId = 0;
+let loadedMimi = null; // { bundle, sampleRate, latentDim, mimiInit, session }
+
+let mimiState = null; // { feeds, initialSet }
+let stretcher = null;
+let currentSampleRate = 24_000;
+let currentSpeed = 1;
+let cumulativeSeconds = 0;
+let chunkDurationSeconds = 0;
+let charsPerSec = 15;
+let currentChunk = null; // { from, weights, chunkChars, startSeconds, estimatedDuration }
+
+function float16Tensor(u16, dims) {
+  const data = hasFloat16Array ? new Float16Array(u16.buffer, u16.byteOffset, u16.length) : u16;
+  return new ort.Tensor("float16", data, dims);
+}
+
+function roundMs(seconds) {
+  return Math.round(seconds * 1000) / 1000;
+}
+
+function buildTimings(startSeconds, durationSeconds, weights) {
+  const list = Array.isArray(weights) && weights.length ? weights : [1];
+  const totalWeight = list.reduce((sum, w) => sum + w, 0) || 1;
+  let cursor = startSeconds;
+  return list.map((weight) => {
+    const begin = cursor;
+    cursor += (durationSeconds * weight) / totalWeight;
+    return [roundMs(begin), roundMs(cursor)];
+  });
+}
+
+function applyEdgeFade(samples, sampleRate, fadeIn, fadeOut) {
+  const fadeSamples = Math.min(Math.floor(sampleRate * 0.005), Math.floor(samples.length / 2));
+  if (fadeSamples <= 1) return;
+  if (fadeIn) {
+    for (let i = 0; i < fadeSamples; i++) {
+      samples[i] *= i / fadeSamples;
+    }
+  }
+  if (fadeOut) {
+    const start = samples.length - fadeSamples;
+    for (let i = 0; i < fadeSamples; i++) {
+      samples[start + i] *= (fadeSamples - 1 - i) / fadeSamples;
+    }
+  }
+}
+
+function disposeTensorMap(map, skipSet) {
+  if (!map) return;
+  for (const tensor of Object.values(map)) {
+    if (tensor && !skipSet?.has(tensor) && typeof tensor.dispose === "function") {
+      tensor.dispose();
+    }
+  }
+}
+
+function clearMimiState() {
+  if (!mimiState) return;
+  disposeTensorMap(mimiState.feeds, mimiState.initialSet);
+  mimiState = null;
+}
+
+function createInitialMimiState(mimiInit) {
+  const feeds = {};
+  const initialSet = new Set();
+  for (let i = 0; i < mimiInit.length; i++) {
+    const entry = mimiInit[i];
+    const tensor = entry.dtype === "float16"
+      ? float16Tensor(entry.data, entry.dims)
+      : new ort.Tensor(entry.dtype, entry.data, entry.dims);
+    feeds[`state_${i}`] = tensor;
+    initialSet.add(tensor);
+  }
+  return { feeds, initialSet };
+}
+
+function emitAudio(runId, chunkIndex, samples) {
+  if (!samples?.length || runId <= stoppedUpTo || runId !== activeRunId) return;
+  const owned = samples.byteOffset === 0 && samples.byteLength === samples.buffer.byteLength
+    ? samples
+    : samples.slice();
+  const durationSeconds = owned.length / currentSampleRate;
+  chunkDurationSeconds += durationSeconds;
+  self.postMessage(
+    { type: "audio", runId, chunkIndex, samples: owned.buffer, sampleRate: currentSampleRate, durationSeconds },
+    [owned.buffer],
+  );
+}
+
+async function handlePortMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "load-mimi") {
+    if (msg.loadId < latestLoadId) {
+      mimiPort?.postMessage({ type: "mimi-load-error", loadId: msg.loadId, error: "Aborted" });
+      return;
+    }
+    clearMimiState();
+    if (loadedMimi?.session) {
+      try {
+        await loadedMimi.session.release?.();
+      } catch {
+        /* Ignore release errors when switching bundles. */
+      }
+      loadedMimi = null;
+    }
+    let session = null;
+    try {
+      const mimiInit = parseMimiInit(new Uint8Array(msg.mimiInitBuf));
+      if (msg.ortWasmBuf && !ortInitialized) {
+        ort.env.wasm.wasmBinary = new Uint8Array(msg.ortWasmBuf);
+      }
+      session = await ort.InferenceSession.create(new Uint8Array(msg.mimiModelBuf), {
+        executionProviders: ["wasm"],
+        graphOptimizationLevel: "all",
+      });
+      if (msg.ortWasmBuf && !ortInitialized) {
+        ortInitialized = true;
+        ort.env.wasm.wasmBinary = undefined;
+      }
+      if (msg.loadId < latestLoadId) {
+        await session.release?.().catch(() => {});
+        mimiPort?.postMessage({ type: "mimi-load-error", loadId: msg.loadId, error: "Aborted" });
+        return;
+      }
+      loadedMimi = {
+        bundle: msg.bundle,
+        sampleRate: msg.sampleRate,
+        latentDim: msg.latentDim,
+        mimiInit,
+        session,
+      };
+      mimiPort?.postMessage({ type: "mimi-loaded", loadId: msg.loadId, ortInitialized });
+    } catch (error) {
+      if (session) await session.release?.().catch(() => {});
+      mimiPort?.postMessage({
+        type: "mimi-load-error",
+        loadId: msg.loadId,
+        error: error.message || "Could not load Mimi decoder.",
+      });
+    }
+    return;
+  }
+
+  const runId = msg.runId;
+  try {
+    if (msg.type === "run-begin") {
+      if (runId <= stoppedUpTo) return;
+      clearMimiState();
+      activeRunId = runId;
+      currentSampleRate = msg.sampleRate || loadedMimi?.sampleRate || 24_000;
+      currentSpeed = msg.speed || 1;
+      stretcher = new StreamingTimeStretch({ sampleRate: currentSampleRate, speed: currentSpeed });
+      cumulativeSeconds = msg.startSeconds || 0;
+      chunkDurationSeconds = 0;
+      currentChunk = null;
+      return;
+    }
+
+    if (runId <= stoppedUpTo || runId !== activeRunId) return;
+
+    if (msg.type === "chunk-begin") {
+      const chunkChars = msg.chunkChars || 0;
+      const estimatedDuration = Math.max(0.4, ((chunkChars || 1) / charsPerSec) / currentSpeed);
+      currentChunk = {
+        from: msg.from,
+        weights: msg.weights,
+        chunkChars,
+        startSeconds: cumulativeSeconds,
+        estimatedDuration,
+      };
+      self.postMessage({
+        type: "timing",
+        runId,
+        from: msg.from,
+        timings: buildTimings(cumulativeSeconds, estimatedDuration, msg.weights),
+      });
+      return;
+    }
+
+    if (msg.type === "subchunk-reset") {
+      clearMimiState();
+      if (!loadedMimi) throw new Error("Mimi decoder is not loaded.");
+      mimiState = createInitialMimiState(loadedMimi.mimiInit);
+      return;
+    }
+
+    if (msg.type === "decode-batch") {
+      if (!loadedMimi || !mimiState) throw new Error("Mimi decoder state is not initialized.");
+      const latentArray = new Float32Array(msg.latents);
+      const latentTensor = new ort.Tensor("float32", latentArray, [1, msg.count, loadedMimi.latentDim]);
+      const outputs = await loadedMimi.session.run({ latent: latentTensor, ...mimiState.feeds });
+      const rawAudio = outputs.audio_frame.data;
+      const pcm = new Float32Array(rawAudio.length);
+      pcm.set(rawAudio);
+      outputs.audio_frame.dispose?.();
+      latentTensor.dispose?.();
+
+      const nextFeeds = {};
+      for (let i = 0; i < mimiState.initialSet.size; i++) {
+        nextFeeds[`state_${i}`] = outputs[`out_state_${i}`];
+      }
+      disposeTensorMap(mimiState.feeds, mimiState.initialSet);
+      mimiState.feeds = nextFeeds;
+
+      if (runId > stoppedUpTo && runId === activeRunId) {
+        applyEdgeFade(pcm, currentSampleRate, msg.fadeIn, msg.fadeOut);
+        emitAudio(runId, msg.chunkIndex, stretcher.process(pcm));
+        if (currentChunk && chunkDurationSeconds > currentChunk.estimatedDuration * 0.9) {
+          currentChunk.estimatedDuration = chunkDurationSeconds + 0.8;
+          self.postMessage({
+            type: "timing",
+            runId,
+            from: currentChunk.from,
+            timings: buildTimings(currentChunk.startSeconds, currentChunk.estimatedDuration, currentChunk.weights),
+          });
+        }
+      }
+      await yieldMacrotask();
+      return;
+    }
+
+    if (msg.type === "chunk-end") {
+      if (!msg.isLast) {
+        const pauseSamples = Math.round(currentSampleRate * INTER_CHUNK_PAUSE_SECONDS);
+        emitAudio(runId, msg.chunkIndex, stretcher.process(new Float32Array(pauseSamples)));
+      } else {
+        emitAudio(runId, msg.chunkIndex, stretcher.flush());
+      }
+      const unstretchedSeconds = chunkDurationSeconds * currentSpeed;
+      if (unstretchedSeconds > 0.4 && currentChunk?.chunkChars > 10) {
+        const measured = currentChunk.chunkChars / unstretchedSeconds;
+        charsPerSec = Math.max(8, Math.min(25, charsPerSec * 0.4 + measured * 0.6));
+      }
+      const timings = buildTimings(cumulativeSeconds, chunkDurationSeconds, msg.weights);
+      cumulativeSeconds += chunkDurationSeconds;
+      chunkDurationSeconds = 0;
+      currentChunk = null;
+      self.postMessage({
+        type: "chunk-done",
+        runId,
+        chunkIndex: msg.chunkIndex,
+        completed: msg.completed,
+        total: msg.total,
+        from: msg.from,
+        timings,
+      });
+      await yieldMacrotask();
+      return;
+    }
+
+    if (msg.type === "run-end") {
+      clearMimiState();
+      currentChunk = null;
+      activeRunId = 0;
+      self.postMessage({ type: "done", runId });
+    }
+  } catch (error) {
+    clearMimiState();
+    currentChunk = null;
+    if (runId && runId === activeRunId && runId > stoppedUpTo) {
+      activeRunId = 0;
+      self.postMessage({
+        type: "error",
+        runId,
+        error: error.message || "Audio decoding failed.",
+      });
+    }
+  }
+}
+
+self.addEventListener("message", (event) => {
+  const msg = event.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "init-port" && msg.port) {
+    mimiPort = msg.port;
+    mimiPort.onmessage = (portEvent) => {
+      const payload = portEvent.data;
+      if (payload?.type === "load-mimi" && payload.loadId > latestLoadId) {
+        latestLoadId = payload.loadId;
+      }
+      taskQueue = taskQueue.then(() => handlePortMessage(payload));
+    };
+  } else if (msg.type === "stop") {
+    stoppedUpTo = Math.max(stoppedUpTo, msg.runId || activeRunId);
+    activeRunId = 0;
+    currentChunk = null;
+  }
+});

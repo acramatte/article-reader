@@ -5,9 +5,9 @@ import { setTimeout } from "node:timers/promises";
 const image = process.argv[2] || "article-reader:local";
 const docker = (...args) => execFileSync("docker", args, { encoding: "utf8" }).trim();
 const id = docker("run", "--detach", "--rm", "--init", "--read-only", "--cap-drop=ALL",
-  "--security-opt=no-new-privileges:true", "--memory=512m", "--cpus=1", "--pids-limit=128",
-  "--tmpfs", "/tmp:size=16m,mode=1777", "--tmpfs", "/spool:size=272m,mode=0700,uid=1000,gid=1000",
-  "--env", "STREAM_SPOOL_DIR=/spool", "--publish", "127.0.0.1::3001", image);
+  "--security-opt=no-new-privileges:true", "--memory=768m", "--cpus=1", "--pids-limit=128",
+  "--tmpfs", "/tmp:size=16m,mode=1777", "--tmpfs", "/models:size=300m,mode=0700,uid=1000,gid=1000",
+  "--env", "MODEL_CACHE_DIR=/models", "--publish", "127.0.0.1::3001", image);
 try {
   const port = docker("port", id, "3001/tcp").split(":").at(-1);
   const base = `http://127.0.0.1:${port}`;
@@ -32,6 +32,16 @@ try {
   assert.equal(favicon.status, 200);
   assert.equal(favicon.headers.get("content-type"), "image/svg+xml");
   assert.match(await favicon.text(), /<svg\s[^>]*viewBox="0 0 32 32"/);
+  const configRes = await fetch(`${base}/api/config`);
+  assert.equal(configRes.status, 200);
+  const config = await configRes.json();
+  assert.equal(config.tts.engine, "pocket-browser");
+  const wasmRes = await fetch(`${base}/ort/ort-wasm-simd-threaded.wasm`);
+  assert.equal(wasmRes.status, 200);
+  assert.equal(wasmRes.headers.get("content-type"), "application/wasm");
+  const silenceRes = await fetch(`${base}/silence.wav`);
+  assert.equal(silenceRes.status, 200);
+  assert.equal(silenceRes.headers.get("content-type"), "audio/wav");
   const post = url => fetch(`${base}/api/article`, { method: "POST",
     headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }) });
   const blocked = await post("http://127.0.0.1/");
@@ -44,7 +54,7 @@ try {
     assert.ok(body.title && body.text.length > 100);
     console.log(`Real extraction: ${body.title}, ${body.text.length} characters`);
   }
-  console.log("Container smoke passed: health, non-root user, production assets, SSRF rejection under runtime limits. TTS not exercised.");
+  console.log("Container smoke passed: health, non-root user, production assets, ORT WASM, /api/config, SSRF rejection under runtime limits.");
 } finally {
   docker("stop", id);
 }

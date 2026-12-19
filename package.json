@@ -9,7 +9,6 @@
     "test:browser": "playwright test",
     "dev": "vite --host 0.0.0.0",
     "backend": "node server.mjs",
-    "streaming": "node streaming-server.mjs",
     "build": "vite build",
     "start": "node server.mjs"
   },
@@ -24,6 +23,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",
+    "onnxruntime-web": "^1.31.1",
     "vite": "^8.3.1"
   }
 }

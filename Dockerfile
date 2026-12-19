@@ -3,7 +3,7 @@ FROM node:24.21.0-bookworm-slim@sha256:0e0ff40c39bc087845bfb27465a0df4ea41952009
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --include=dev
-COPY index.html main.js reader-mode.mjs stream-player.mjs narration-highlight.mjs styles.css vite.config.js csp.mjs ./
+COPY index.html main.js reader-mode.mjs browser-player.mjs tts-engine.mjs tts-worker.mjs mimi-worker.mjs tts-catalog.mjs sentencepiece.mjs pocket-tts-binary.mjs time-stretch.mjs model-cache.mjs narration-highlight.mjs chunks.mjs speech-text.mjs number-words.mjs styles.css vite.config.js csp.mjs ./
 COPY public/ ./public/
 RUN npm run build
 
@@ -17,10 +17,8 @@ RUN apt-get update \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force \
-    && apt-get update && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
-COPY server.mjs csp.mjs errors.mjs article.mjs isolate.mjs isolated-worker.mjs streaming-server.mjs streaming.mjs streaming-api.mjs tts-provider.mjs chunks.mjs speech-text.mjs number-words.mjs tts-client.mjs ./
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+COPY server.mjs model-assets.mjs tts-catalog.mjs csp.mjs errors.mjs article.mjs isolate.mjs isolated-worker.mjs ./
 # npm is only needed to install prod deps above; the container runs node
 # only, and the npm bundle ships vulnerable transitive deps, so drop it
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx

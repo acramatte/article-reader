@@ -1,11 +1,12 @@
-import { StreamingPlayer } from "./stream-player.mjs";
+import { BrowserPlayer } from "./browser-player.mjs";
+import { BrowserTtsEngine } from "./tts-engine.mjs";
 import { NarrationHighlight } from "./narration-highlight.mjs";
 import { controls, hasText, isActive, settle, status as playerStatus } from "./reader-mode.mjs";
 import { PlaybackBookmark } from "./public/streaming-state.js";
 import { loadTtsSettings } from "./public/tts-settings.js";
 
-// Bundle the same validated bookmark used by the diagnostic player.
 const bookmarkReady = Promise.resolve(new PlaybackBookmark());
+const engine = new BrowserTtsEngine();
 
 const $ = (selector) => document.querySelector(selector);
 const textArea = $("#text");
@@ -17,10 +18,13 @@ const reader = { mode: "landing", hasRead: false, ready: false };
 let active = false; // The current narration has not ended.
 let article = null; // Title, byline and URL of the extracted article the text came from; edits keep them.
 let shown = null; // The text in the article panel, once it is visible.
+let maxTextChars = 100_000;
 let indicator = null;
 let pauseAnimations = [];
-const highlight = new NarrationHighlight({ container: $("#article-body"), audio: $("#narration-audio"),
-  position: () => narrator?.position() ?? 0 });
+const highlight = new NarrationHighlight({
+  container: $("#article-body"),
+  position: () => narrator?.position() ?? 0,
+});
 
 // The article panel always shows exactly the narrated text: sentence offsets address its text node.
 // Pasted text has no title, byline or source of its own.
@@ -113,8 +117,11 @@ function render(update) {
   $("#listening-card").hidden = false;
   active = isActive(update);
   reader.mode = settle(reader.mode, update);
-  if (active) highlight.update(); // Player updates include recovery offset changes, not only media events.
-  else highlight.clear();
+  if (active) highlight.setPlaying(!update.paused);
+  else {
+    highlight.setPlaying(false);
+    highlight.clear();
+  }
   renderControls();
   const view = playerStatus(reader.mode, update);
   setDisabled($("#stop"), !view.canStop);
@@ -124,7 +131,6 @@ function render(update) {
   setIndicator(view.indicator);
   $("#recovery-note").hidden = !update.warning;
   if (update.warning) setText($("#recovery-note"), update.warning);
-  $("#reconnect").hidden = !update.retryAvailable;
   setText($("#buffer"), `${update.bufferedSeconds.toFixed(1)} s`);
   setText($("#progress"), `${update.completed} / ${update.total}`);
   setText($("#first-audio"), update.firstAudioSeconds === null ? "—" : `${update.firstAudioSeconds.toFixed(2)} s`);
@@ -135,19 +141,29 @@ function read(fromUrl) {
   if (active || !reader.ready) return;
   const input = fromUrl ? $("#url").value.trim() : textArea.value.trim();
   if (!input) { showFeedback(fromUrl ? "Enter a webpage URL first." : "Enter some text first."); return; }
-  if (!$("#narration-audio").canPlayType("audio/mpeg")) { showFeedback("This browser does not support MP3 audio playback."); return; }
+  if (!fromUrl && input.length > maxTextChars) {
+    showFeedback(`Narration supports at most ${maxTextChars.toLocaleString("en-US")} characters.`);
+    return;
+  }
+  if (!globalThis.AudioContext && !globalThis.webkitAudioContext) {
+    showFeedback("This browser does not support Web Audio playback.");
+    return;
+  }
   const voice = $("#voice").value;
   const speed = Number($("#speed").value);
   try {
     narrator?.dispose();
+    highlight.setPlaying(false);
     highlight.clear();
     let narrated = input;
-    const session = new StreamingPlayer({
-      audio: $("#narration-audio"), bookmarkReady,
+    const session = new BrowserPlayer({
+      engine,
+      audio: $("#narration-audio"),
+      bookmarkReady,
       onUpdate: (update) => { if (narrator === session) render(update); },
       onTimeline: () => {
         if (narrator !== session) return;
-        // Pasted text moves from the editor to the article panel once the narration is accepted.
+        // Pasted text moves from the editor to the article panel once the narration plan is ready.
         if (shown !== narrated) {
           showNarratedText(narrated);
           $("#editor").open = false;
@@ -159,6 +175,8 @@ function read(fromUrl) {
     narrator = session;
     reader.mode = fromUrl ? "fetching" : "text";
     if (!fromUrl) reader.hasRead = true;
+    // Unlock audio synchronously inside the user gesture before any await (required on iOS Safari / Android Brave).
+    session.unlockAudio();
     $("#diagnostics").hidden = false;
     render({ state: "loading", paused: false, bufferedSeconds: 0, completed: 0, total: 0, firstAudioSeconds: null, underruns: 0 });
     if (trigger === $("#read-url") || trigger === $("#read-start")) $("#stop").focus({ preventScroll: true });
@@ -167,6 +185,9 @@ function read(fromUrl) {
       if (fromUrl) {
         const extracted = await (await post("/api/article", { url: input }, signal)).json();
         signal.throwIfAborted();
+        if (extracted.text.length > maxTextChars) {
+          throw new Error(`Narration supports at most ${maxTextChars.toLocaleString("en-US")} characters.`);
+        }
         textArea.value = text = extracted.text;
         article = { title: extracted.title, byline: extracted.byline, url: extracted.url };
         reader.mode = "article";
@@ -177,8 +198,12 @@ function read(fromUrl) {
         $("#paste-fallback").setAttribute("aria-expanded", "false");
       } else if (article) showNarratedText(text);
       narrated = text;
-      return { text, voice, speed, title: article ? article.title.slice(0, 200) : "Pasted text",
-        byline: article ? article.byline.slice(0, 500) : "", ...(article ? { sourceUrl: article.url } : {}) };
+      return {
+        text, voice, speed,
+        title: article ? article.title.slice(0, 200) : "Pasted text",
+        byline: article ? article.byline.slice(0, 500) : "",
+        sourceUrl: article ? article.url : "",
+      };
     });
   } catch (error) { showFeedback(error.message); }
 }
@@ -209,29 +234,34 @@ function updateSettingsSummary() {
   setText($("#settings-summary"), selection);
   $("#voice-settings summary").setAttribute("aria-label", `Voice and speed: ${selection}`);
 }
-for (const id of ["#voice", "#speed"]) $(id).addEventListener("change", updateSettingsSummary);
+$("#voice").addEventListener("change", () => {
+  updateSettingsSummary();
+  if (reader.ready) engine.preload($("#voice").value);
+});
+$("#speed").addEventListener("change", updateSettingsSummary);
 renderControls();
 $("#pause").addEventListener("click", () => void narrator?.togglePause());
 $("#stop").addEventListener("click", async () => {
   await narrator?.shutdown();
   $(hasText(reader.mode) ? "#read-start" : "#read-url").focus({ preventScroll: true });
 });
-$("#reconnect").addEventListener("click", () => void narrator?.refresh());
-// Leaving the page must not cancel server-owned synthesis or native playback.
 window.addEventListener("pagehide", () => narrator?.savePosition(true));
 document.addEventListener("visibilitychange", () => { if (document.hidden) narrator?.savePosition(true); });
-window.addEventListener("pageshow", () => void narrator?.refresh());
 
-const recovery = new StreamingPlayer({
-  audio: $("#narration-audio"), bookmarkReady,
-  onUpdate: update => { if (narrator === recovery) render(update); },
+const recovery = new BrowserPlayer({
+  engine,
+  audio: $("#narration-audio"),
+  bookmarkReady,
+  onUpdate: (update) => { if (narrator === recovery) render(update); },
   onTimeline: () => { if (narrator === recovery) highlight.setTimeline(recovery.sentences, recovery.timings); },
-  onRestore: content => {
+  onRestore: (content) => {
     if (narrator !== recovery) return;
     reader.mode = content.sourceUrl ? "article" : "text";
     reader.hasRead = true;
     textArea.value = content.text;
-    $("#voice").value = content.voice;
+    if ([...$("#voice").options].some((option) => option.value === content.voice)) {
+      $("#voice").value = content.voice;
+    }
     $("#speed").value = String(content.speed);
     updateSettingsSummary();
     if (content.sourceUrl) {
@@ -244,14 +274,18 @@ const recovery = new StreamingPlayer({
   },
 });
 narrator = recovery;
-void loadTtsSettings($("#voice")).then(async () => {
+void loadTtsSettings($("#voice")).then(async (tts) => {
+  if (Number.isInteger(tts.maxTextChars) && tts.maxTextChars > 0) maxTextChars = tts.maxTextChars;
+  engine.configure(tts);
   reader.ready = true;
   updateSettingsSummary();
   renderControls();
   // Recovery must set the saved voice only after its option exists.
   const restored = await recovery.restore();
   if (!restored && narrator === recovery && recovery.bookmark.warning) showFeedback(recovery.bookmark.warning);
-}).catch(error => {
+  // Silently warm up the selected voice model in the background so playback starts almost instantly.
+  if ($("#voice").value) engine.preload($("#voice").value);
+}).catch((error) => {
   if (narrator !== recovery) return;
   if (!reader.ready) {
     setText($("#settings-summary"), "Voices unavailable");
