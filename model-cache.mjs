@@ -66,9 +66,33 @@ function concatChunks(chunks, totalBytes) {
   return merged.buffer;
 }
 
+function raceAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function fetchCachedAsset(url, { key = url, expectedBytes, expectedSha256, signal, onProgress, fetchImpl = fetch } = {}) {
-  const db = await openDb();
-  const cached = await readFromCache(db, key);
+  signal?.throwIfAborted?.();
+  const db = await raceAbort(openDb(), signal);
+  signal?.throwIfAborted?.();
+  const cached = await raceAbort(readFromCache(db, key), signal);
+  signal?.throwIfAborted?.();
   if (cached?.data instanceof ArrayBuffer) {
     const bytesMatch = expectedBytes == null || cached.data.byteLength === expectedBytes;
     const hashMatch = !expectedSha256 || !cached.sha256 || cached.sha256 === expectedSha256;
@@ -91,6 +115,7 @@ export async function fetchCachedAsset(url, { key = url, expectedBytes, expected
     const chunks = [];
     let loaded = 0;
     while (true) {
+      signal?.throwIfAborted?.();
       const { done, value } = await reader.read();
       if (done) break;
       chunks.push(value);
@@ -103,6 +128,7 @@ export async function fetchCachedAsset(url, { key = url, expectedBytes, expected
     onProgress?.({ loaded: buffer.byteLength, total: total ?? buffer.byteLength, fromCache: false });
   }
 
+  signal?.throwIfAborted?.();
   if (expectedBytes != null && buffer.byteLength !== expectedBytes) {
     throw new Error(`Downloaded voice asset size mismatch (expected ${expectedBytes} bytes, got ${buffer.byteLength}).`);
   }
@@ -115,6 +141,8 @@ export async function fetchCachedAsset(url, { key = url, expectedBytes, expected
     }
   }
 
-  void writeToCache(db, key, { data: buffer, bytes: buffer.byteLength, sha256 });
+  if (!signal?.aborted) {
+    void writeToCache(db, key, { data: buffer, bytes: buffer.byteLength, sha256 });
+  }
   return buffer;
 }

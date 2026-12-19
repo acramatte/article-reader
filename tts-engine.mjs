@@ -178,12 +178,13 @@ export class BrowserTtsEngine {
     return this.activeRunId;
   }
 
-  sendDemand(bufferedAheadSeconds) {
-    if (!this.worker || !this.activeRunId) return;
+  sendDemand(bufferedAheadSeconds, runId) {
+    if (!this.worker || !this.activeRunId || (runId != null && runId !== this.activeRunId)) return;
     this.worker.postMessage({ type: "demand", runId: this.activeRunId, bufferedAheadSeconds });
   }
 
-  stop() {
+  stop(runId) {
+    if (runId != null && runId !== this.activeRunId) return;
     const stoppingRunId = this.activeRunId;
     this.activeHandlers = null;
     this.activeRunId = 0;
