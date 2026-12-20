@@ -19,6 +19,7 @@ if (isWorker) {
 const SENTENCE_PAUSE_CHARS = 12;
 const FIRST_CHUNK_LIMIT = 500;
 const CHUNK_LIMIT = 500;
+const CHUNK_PACK_LIMIT = 180;
 const DEFAULT_MAX_TOKENS_PER_SUBCHUNK = 50;
 const PAUSE_SECONDS_BY_BOUNDARY = {
   terminal: 0.38,
@@ -397,7 +398,7 @@ async function synthesizeSubChunk(text, bundleObj, voiceKv, runId, { isFirstSubC
   const isTerminal = boundary === "terminal";
   const resolvedFramesAfterEos = framesAfterEosOverride != null
     ? framesAfterEosOverride
-    : (isTerminal ? 2 : 1);
+    : (isTerminal ? null : 5);
   const { text: prepared, framesAfterEos } = prepareBundleText(text, textRules, resolvedFramesAfterEos, {
     preserveBoundary: !isTerminal,
     continuation: isContinuation,
@@ -569,7 +570,7 @@ async function runNarration(message) {
 
     let plan;
     try {
-      plan = planNarration(text, { language, firstLimit: FIRST_CHUNK_LIMIT, limit: CHUNK_LIMIT });
+      plan = planNarration(text, { language, firstLimit: FIRST_CHUNK_LIMIT, limit: CHUNK_LIMIT, packLimit: CHUNK_PACK_LIMIT });
     } catch (error) {
       if (activeRunId === runId) {
         self.postMessage({ type: "error", runId, error: error.message || "Could not prepare narration text." });
@@ -645,9 +646,10 @@ async function runNarration(message) {
           if (activeRunId !== runId) return;
           await waitForDemand(runId);
           if (activeRunId !== runId) return;
-          const boundary = classifyBoundary(subChunk);
+          const isLastInChunk = subIndex === subChunks.length - 1;
+          const boundary = (chunk.paragraphEnd && isLastInChunk) ? "terminal" : classifyBoundary(subChunk);
           const isContinuation = prevBoundary !== null && prevBoundary !== "terminal";
-          const isLastSubChunk = isLast && subIndex === subChunks.length - 1;
+          const isLastSubChunk = isLast && isLastInChunk;
           const pauseSeconds = isLastSubChunk ? 0 : (PAUSE_SECONDS_BY_BOUNDARY[boundary] ?? 0);
           mimiPort.postMessage({ type: "subchunk-reset", runId });
           await synthesizeSubChunk(subChunk, loaded.bundle, loaded.voiceKv, runId, {

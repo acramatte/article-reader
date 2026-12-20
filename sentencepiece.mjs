@@ -209,10 +209,21 @@ export function splitByTokenBudget(text, tokenizer, rules = {}, maxTokens = 50) 
   if (!trimmed) return [];
 
   const tokenCount = (candidate) => {
-    const prepared = prepareBundleText(candidate, rules, null, {
-      preserveBoundary: classifyBoundary(candidate) !== "terminal",
-    });
-    return prepared.text ? tokenizer.encode(prepared.text).length : 0;
+    const isTerminal = classifyBoundary(candidate) === "terminal";
+    const preserveOptions = (!isTerminal && rules.append_terminal_punctuation) ? [true, false] : [true];
+    const contOptions = rules.capitalize_first_letter ? [false, true] : [false];
+    let worst = 0;
+    const seen = new Set();
+    for (const preserveBoundary of preserveOptions) {
+      for (const continuation of contOptions) {
+        const prepared = prepareBundleText(candidate, rules, null, { preserveBoundary, continuation });
+        if (!prepared.text || seen.has(prepared.text)) continue;
+        seen.add(prepared.text);
+        const len = tokenizer.encode(prepared.text).length;
+        if (len > worst) worst = len;
+      }
+    }
+    return worst;
   };
 
   if (tokenCount(trimmed) <= maxTokens) {
@@ -232,9 +243,13 @@ export function splitByTokenBudget(text, tokenizer, rules = {}, maxTokens = 50) 
     if (clauseParts.length > 1) {
       return clauseParts.flatMap((part, i) => splitAtomic(part, i === 0 ? sepBefore : " "));
     }
-    const wordParts = splitByPattern(value, /\s+/gu);
+    const wordParts = splitByPattern(value, /\s+/gu, { skipAbbreviation: true });
     if (wordParts.length > 1) {
       return wordParts.flatMap((part, i) => splitAtomic(part, i === 0 ? sepBefore : " "));
+    }
+    const plainWordParts = splitByPattern(value, /\s+/gu);
+    if (plainWordParts.length > 1) {
+      return plainWordParts.flatMap((part, i) => splitAtomic(part, i === 0 ? sepBefore : " "));
     }
 
     const chars = Array.from(value);
