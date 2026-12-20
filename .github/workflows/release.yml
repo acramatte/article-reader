@@ -1,0 +1,48 @@
+name: Release
+
+# Tags the GHCR image that the Container workflow already built and tested for the released commit
+# (sha-<commit>) with the release version, so the versioned image is byte-identical to the tested one.
+# Run it by hand to backfill a release, or to retry one published before its commit's image was pushed.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish as an image tag, e.g. v1.0.0
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  image:
+    name: Tag the release image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Tag sha-<commit> with the release version
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$TAG is not a vMAJOR.MINOR.PATCH[-prerelease] tag"; exit 1
+          fi
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if ! docker buildx imagetools inspect "$image:sha-$sha" >/dev/null; then
+            echo "::error::$image:sha-$sha not found: release a commit on main once its Container run has published, then re-run this workflow"
+            exit 1
+          fi
+          docker buildx imagetools create --tag "$image:$TAG" "$image:sha-$sha"
+          echo "Published $image:$TAG from sha-$sha"
