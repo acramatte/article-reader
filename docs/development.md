@@ -47,6 +47,10 @@ npm run test:browser
 
 The browser suite starts dedicated servers on UI port 5197 and backend port 3017; override them with `READER_UI_PORT` and `READER_BACKEND_PORT`. Traces and screenshots go to `.ui-review/playwright/`. Synthetic UI tests mock the TTS worker module under the real CSP; real end-to-end tests load actual Pocket TTS ONNX weights through `/api/models/*` and verify English (`jane`, `michael`) and French (`estelle`) playback, warm startup latency, multi-chunk continuity, text normalization, and mobile layout.
 
+## Releases
+
+[release-please](https://github.com/googleapis/release-please) reads the conventional commits on `main` and keeps one release pull request open that bumps the version in `package.json` and writes `CHANGELOG.md`: `fix` makes a patch release, `feat` a minor one, and `!` or a `BREAKING CHANGE:` footer a major one; `refactor`, `docs`, `test` and `chore` commits are left out. Squash or rebase-merge that pull request (no merge commits) to tag `vX.Y.Z` and publish the GitHub release; `.github/workflows/release.yml` then tags the release commit's tested GHCR image `sha-<commit>` as `vX.Y.Z` too. It runs after the Container workflow succeeds on `main`, so CI does not run on the release pull request itself. To backfill or retry the image tag of an existing release, run it by hand: `gh workflow run release.yml -f tag=vX.Y.Z`. The release state lives in `release-please-config.json` and `.release-please-manifest.json`.
+
 ## Manual pronunciation regression check
 
 `scripts/pronunciation.mjs` and `tests/pronunciation.test.mjs` retain the offline WER scoring helper and tests. Running Whisper against synthesized clips requires supplying WAVs generated externally or locally because the standalone Python TTS services were removed.
