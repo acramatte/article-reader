@@ -38,6 +38,23 @@
         </details>
       </div>
     </header>
+  <div id="workspace" hidden>
+    <section id="article-panel" aria-labelledby="article-title" hidden>
+      <h2 id="article-title"></h2>
+      <p id="byline"></p>
+      <p><a id="source" target="_blank" rel="noopener noreferrer"></a></p>
+      <div id="article-body" tabindex="0" role="region" aria-label="Retrieved article content"></div>
+    </section>
+    <details id="editor">
+      <summary id="editor-summary">Edit article text</summary>
+      <label for="text">Extracted or pasted text</label>
+      <textarea id="text" placeholder="Copy the article text from the webpage and paste it here."></textarea>
+      <p class="hint">Stop to edit. Then use Read again in the audio controls below to generate narration from the beginning.</p>
+    </details>
+  </div>
+  <audio id="narration-audio" preload="none" loop hidden></audio>
+  <p id="recovery-note" role="status" hidden></p>
+  <footer>© 2026 Alexis Cramatte</footer>
   <section id="listening-card" class="console" aria-label="Listening controls" hidden>
     <p id="fallback-advice" class="hint" hidden>This page could not be extracted. Try another URL, or use “Paste text instead” above.</p>
     <div class="console-heading">
@@ -51,35 +68,19 @@
         <button id="stop" type="button" class="secondary" disabled>Stop</button>
       </div>
     </div>
-
-    <details id="diagnostics" hidden>
-      <summary>Buffer &amp; playback details</summary>
-      <dl>
-        <div><dt>Audio buffered</dt><dd id="buffer">0.0 s</dd></div>
-        <div><dt>Prepared chunks</dt><dd id="progress">0 / 0</dd></div>
-        <div><dt>First playback</dt><dd id="first-audio">—</dd></div>
-        <div><dt>Buffer underruns</dt><dd id="underruns">0</dd></div>
-      </dl>
-      <p class="hint">Audio is generated directly in your browser. Voices download once and stay cached locally.</p>
-    </details>
+    <div id="dock-utilities" class="dock-utilities">
+      <details id="diagnostics" hidden>
+        <summary>Buffer &amp; playback details</summary>
+        <dl>
+          <div><dt>Audio buffered</dt><dd id="buffer">0.0 s</dd></div>
+          <div><dt>Prepared chunks</dt><dd id="progress">0 / 0</dd></div>
+          <div><dt>First playback</dt><dd id="first-audio">—</dd></div>
+          <div><dt>Buffer underruns</dt><dd id="underruns">0</dd></div>
+        </dl>
+        <p class="hint">Audio is generated directly in your browser. Voices download once and stay cached locally.</p>
+      </details>
+    </div>
   </section>
-  <div id="workspace" hidden>
-    <section id="article-panel" aria-labelledby="article-title" hidden>
-      <h2 id="article-title"></h2>
-      <p id="byline"></p>
-      <p><a id="source" target="_blank" rel="noopener noreferrer"></a></p>
-      <div id="article-body" tabindex="0" role="region" aria-label="Retrieved article content"></div>
-    </section>
-    <details id="editor">
-      <summary id="editor-summary">Edit article text</summary>
-      <label for="text">Extracted or pasted text</label>
-      <textarea id="text" placeholder="Copy the article text from the webpage and paste it here."></textarea>
-      <p class="hint">Stop to edit. Then use Read again in the listening card to generate narration from the beginning.</p>
-    </details>
-  </div>
-  <audio id="narration-audio" preload="none" loop hidden></audio>
-  <p id="recovery-note" role="status" hidden></p>
-  <footer>© 2026 Alexis Cramatte</footer>
   </main>
   <script type="module" src="/main.js"></script>
 </body>

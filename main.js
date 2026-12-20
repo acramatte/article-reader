@@ -62,10 +62,21 @@ function revealWorkspace() {
   $("#reader").classList.add("is-revealed");
 }
 
+function showListeningCard() {
+  const card = $("#listening-card");
+  const dockUtilities = $("#dock-utilities");
+  const voiceSettings = $("#voice-settings");
+  if (voiceSettings.parentElement !== dockUtilities) {
+    voiceSettings.open = false;
+    dockUtilities.prepend(voiceSettings);
+  }
+  if (card.hidden) card.hidden = false;
+}
+
 function openFallback() {
   if (active) return;
   reader.mode = "editing";
-  $("#listening-card").hidden = false;
+  showListeningCard();
   revealWorkspace();
   $("#editor").open = true;
   $("#paste-fallback").setAttribute("aria-expanded", "true");
@@ -94,7 +105,7 @@ function setDisabled(element, disabled) {
 }
 
 function showFeedback(message) {
-  $("#listening-card").hidden = false;
+  showListeningCard();
   setText(statusText, message);
   setIndicator(null);
 }
@@ -114,7 +125,7 @@ function setIndicator(next) {
 }
 
 function render(update) {
-  $("#listening-card").hidden = false;
+  showListeningCard();
   active = isActive(update);
   reader.mode = settle(reader.mode, update);
   if (active) highlight.setPlaying(!update.paused);
@@ -173,6 +184,7 @@ function read(fromUrl) {
     });
     const trigger = document.activeElement;
     narrator = session;
+    $("#voice-settings").open = false;
     reader.mode = fromUrl ? "fetching" : "text";
     if (!fromUrl) reader.hasRead = true;
     // Unlock audio synchronously inside the user gesture before any await (required on iOS Safari / Android Brave).
@@ -239,6 +251,19 @@ $("#voice").addEventListener("change", () => {
   if (reader.ready) engine.preload($("#voice").value);
 });
 $("#speed").addEventListener("change", updateSettingsSummary);
+for (const id of ["#voice-settings", "#diagnostics"]) {
+  $(id).addEventListener("toggle", (event) => {
+    const details = event.currentTarget;
+    if (!details.open || !details.closest("#listening-card")) return;
+    const overflow = $("#listening-card").getBoundingClientRect().bottom - (window.innerHeight - 12);
+    if (overflow > 0) {
+      window.scrollBy({
+        top: overflow + 4,
+        behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      });
+    }
+  });
+}
 renderControls();
 $("#pause").addEventListener("click", () => void narrator?.togglePause());
 $("#stop").addEventListener("click", async () => {
