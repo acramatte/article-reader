@@ -10,6 +10,10 @@ ort.env.wasm.numThreads = 1;
 ort.env.logLevel = "error";
 
 const INTER_CHUNK_PAUSE_SECONDS = 0.14;
+const SILENCE_THRESHOLD = 0.008;
+const SILENCE_WINDOW_SECONDS = 0.01;
+const HEAD_KEEP_SECONDS = 0.03;
+const TAIL_KEEP_SECONDS = 0.06;
 const hasFloat16Array = typeof Float16Array === "function";
 
 // Zero-clamp macrotask yield so stop messages from the main thread run between decode batches
@@ -45,6 +49,8 @@ let cumulativeSeconds = 0;
 let chunkDurationSeconds = 0;
 let charsPerSec = 15;
 let currentChunk = null; // { from, weights, chunkChars, startSeconds, estimatedDuration }
+let awaitingSpeech = true;
+let preRoll = null;
 
 function float16Tensor(u16, dims) {
   const data = hasFloat16Array ? new Float16Array(u16.buffer, u16.byteOffset, u16.length) : u16;
@@ -82,6 +88,38 @@ function applyEdgeFade(samples, sampleRate, fadeIn, fadeOut) {
   }
 }
 
+function windowRms(samples, offset, len) {
+  let sum = 0;
+  for (let i = 0; i < len; i++) {
+    const v = samples[offset + i];
+    sum += v * v;
+  }
+  return Math.sqrt(sum / len);
+}
+
+export function trimLeadingSilence(samples, sampleRate, threshold = SILENCE_THRESHOLD, keepSeconds = HEAD_KEEP_SECONDS) {
+  const win = Math.max(1, Math.round(sampleRate * SILENCE_WINDOW_SECONDS));
+  const keep = Math.max(0, Math.round(sampleRate * keepSeconds));
+  for (let i = 0; i + win <= samples.length; i += win) {
+    if (windowRms(samples, i, win) >= threshold) {
+      return { active: true, samples: samples.subarray(Math.max(0, i - keep)) };
+    }
+  }
+  const tailStart = Math.max(0, samples.length - keep);
+  return { active: false, samples: samples.subarray(tailStart) };
+}
+
+export function trimTrailingSilence(samples, sampleRate, threshold = SILENCE_THRESHOLD, keepSeconds = TAIL_KEEP_SECONDS) {
+  const win = Math.max(1, Math.round(sampleRate * SILENCE_WINDOW_SECONDS));
+  const keep = Math.max(0, Math.round(sampleRate * keepSeconds));
+  for (let i = samples.length - win; i >= 0; i -= win) {
+    if (windowRms(samples, i, win) >= threshold) {
+      return samples.subarray(0, Math.min(samples.length, i + win + keep));
+    }
+  }
+  return samples.subarray(0, 0);
+}
+
 function disposeTensorMap(map, skipSet) {
   if (!map) return;
   for (const tensor of Object.values(map)) {
@@ -92,6 +130,8 @@ function disposeTensorMap(map, skipSet) {
 }
 
 function clearMimiState() {
+  awaitingSpeech = true;
+  preRoll = null;
   if (!mimiState) return;
   disposeTensorMap(mimiState.feeds, mimiState.initialSet);
   mimiState = null;
@@ -252,8 +292,44 @@ async function handlePortMessage(msg) {
       mimiState.feeds = nextFeeds;
 
       if (runId > stoppedUpTo && runId === activeRunId) {
-        applyEdgeFade(pcm, currentSampleRate, msg.fadeIn, msg.fadeOut);
-        emitAudio(runId, msg.chunkIndex, stretcher.process(pcm));
+        let clip = pcm;
+        let applyFadeIn = false;
+        let trimTail = msg.fadeOut;
+        if (awaitingSpeech) {
+          let input = clip;
+          if (preRoll?.length) {
+            input = new Float32Array(preRoll.length + clip.length);
+            input.set(preRoll);
+            input.set(clip, preRoll.length);
+          }
+          const lead = trimLeadingSilence(input, currentSampleRate);
+          if (lead.active) {
+            awaitingSpeech = false;
+            preRoll = null;
+            clip = lead.samples === input ? input : lead.samples.slice();
+            applyFadeIn = true;
+          } else if (msg.fadeOut) {
+            awaitingSpeech = false;
+            preRoll = null;
+            clip = lead.samples.slice();
+            applyFadeIn = true;
+            trimTail = false;
+          } else {
+            preRoll = lead.samples.slice();
+            clip = null;
+          }
+        }
+        if (clip && trimTail) {
+          clip = trimTrailingSilence(clip, currentSampleRate);
+        }
+        if (clip?.length) {
+          applyEdgeFade(clip, currentSampleRate, applyFadeIn || (msg.fadeIn && !awaitingSpeech), msg.fadeOut);
+          emitAudio(runId, msg.chunkIndex, stretcher.process(clip));
+        }
+        if (msg.fadeOut && Number.isFinite(msg.pauseSeconds) && msg.pauseSeconds > 0) {
+          const pauseSamples = Math.round(currentSampleRate * msg.pauseSeconds);
+          emitAudio(runId, msg.chunkIndex, stretcher.process(new Float32Array(pauseSamples)));
+        }
         if (currentChunk && chunkDurationSeconds > currentChunk.estimatedDuration * 0.9) {
           currentChunk.estimatedDuration = chunkDurationSeconds + 0.8;
           self.postMessage({
@@ -269,11 +345,11 @@ async function handlePortMessage(msg) {
     }
 
     if (msg.type === "chunk-end") {
-      if (!msg.isLast) {
+      if (msg.isLast) {
+        emitAudio(runId, msg.chunkIndex, stretcher.flush());
+      } else if (!msg.subchunkPauses) {
         const pauseSamples = Math.round(currentSampleRate * INTER_CHUNK_PAUSE_SECONDS);
         emitAudio(runId, msg.chunkIndex, stretcher.process(new Float32Array(pauseSamples)));
-      } else {
-        emitAudio(runId, msg.chunkIndex, stretcher.flush());
       }
       const unstretchedSeconds = chunkDurationSeconds * currentSpeed;
       if (unstretchedSeconds > 0.4 && currentChunk?.chunkChars > 10) {

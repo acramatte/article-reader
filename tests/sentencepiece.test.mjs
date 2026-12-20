@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SentencePieceTokenizer, prepareBundleText, splitByTokenBudget } from "../sentencepiece.mjs";
+import { SentencePieceTokenizer, classifyBoundary, prepareBundleText, splitByTokenBudget } from "../sentencepiece.mjs";
 
 function makeTokenizer() {
   return new SentencePieceTokenizer({
@@ -140,3 +140,120 @@ test("prepareBundleText matches pocket-tts 3.3.0 trailing punctuation, quote, an
   );
 });
 
+test("classifyBoundary and boundary-aware prepareBundleText preserve clause and continuation prosody", () => {
+  assert.equal(classifyBoundary("Done."), "terminal");
+  assert.equal(classifyBoundary('She said, "wait!"'), "terminal");
+  assert.equal(classifyBoundary("First clause,"), "clause");
+  assert.equal(classifyBoundary("Examining the results:"), "clause");
+  assert.equal(classifyBoundary("A split right in the middle"), "continuation");
+
+  const enRules = {
+    remove_semicolons: false,
+    append_terminal_punctuation: true,
+    capitalize_first_letter: true,
+    pad_with_spaces_for_short_inputs: false,
+    replace_characters: {},
+  };
+  assert.equal(
+    prepareBundleText("when we moved the model,", enRules, 1, { preserveBoundary: true, continuation: false }).text,
+    "When we moved the model,",
+  );
+  assert.equal(
+    prepareBundleText("yet listeners noticed pauses.", enRules, 2, { preserveBoundary: false, continuation: true }).text,
+    "yet listeners noticed pauses.",
+  );
+  assert.equal(
+    prepareBundleText("split mid phrase", enRules, 1, { preserveBoundary: true, continuation: true }).text,
+    "split mid phrase",
+  );
+  // Terminal boundaries still receive normal punctuation and capitalization when not a continuation.
+  assert.equal(
+    prepareBundleText("final clause", enRules, 2, { preserveBoundary: false, continuation: false }).text,
+    "Final clause.",
+  );
+});
+
+test("splitByTokenBudget greedily packs sentences and clauses without splitting abbreviations", () => {
+  const tokenizer = new SentencePieceTokenizer({
+    unk: 0,
+    byte_fallback: true,
+    add_dummy_prefix: true,
+    remove_extra_whitespaces: false,
+    pieces: [
+      ["<unk>", 0, 2],
+      ["\u2581", -2.0, 1],
+      ["\u2581Dr", -1.0, 1],
+      ["\u2581Smith", -1.0, 1],
+      ["\u2581said", -1.0, 1],
+      ["\u2581hi", -1.0, 1],
+      ["\u2581bye", -1.0, 1],
+      ["\u2581now", -1.0, 1],
+      [".", -1.0, 1],
+      [",", -1.0, 1],
+    ],
+  });
+  const text = "Dr. Smith said hi. Dr. Smith said bye. Dr. Smith said now.";
+  // Each sentence is 6 tokens (▁Dr, ., ▁Smith, ▁said, ▁hi, .); budget 12 packs two whole sentences.
+  const pieces = splitByTokenBudget(text, tokenizer, { append_terminal_punctuation: true }, 12);
+  assert.deepEqual(pieces, [
+    "Dr. Smith said hi. Dr. Smith said bye.",
+    "Dr. Smith said now.",
+  ]);
+  for (const piece of pieces) {
+    assert.ok(tokenizer.encode(piece).length <= 12, `piece exceeded budget: ${piece}`);
+  }
+});
+
+test("planNarration prefers clause punctuation over plain spaces when splitting oversized sentences", async () => {
+  const { planNarration } = await import("../chunks.mjs");
+  const sentence = "Alpha beta gamma delta epsilon, zeta eta theta iota kappa lambda mu, nu xi omicron pi rho sigma tau.";
+  const { chunks } = planNarration(sentence, { language: "en", firstLimit: 60, limit: 60 });
+  assert.ok(chunks.length >= 2);
+  assert.ok(chunks[0].text.endsWith(","), `expected clause boundary cut, got: ${chunks[0].text}`);
+  assert.equal(chunks.map((c) => c.text).join(" "), sentence);
+});
+
+test("mimi-worker trimLeadingSilence and trimTrailingSilence keep safety margins around speech", async () => {
+  const origSelf = globalThis.self;
+  const origChannel = globalThis.MessageChannel;
+  globalThis.self = {
+    location: { origin: "http://localhost" },
+    addEventListener() {},
+    postMessage() {},
+  };
+  globalThis.MessageChannel = class {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage() {}, close() {} };
+    }
+  };
+  let mod;
+  try {
+    mod = await import(`../mimi-worker.mjs?trim-test=${Date.now()}`);
+  } finally {
+    globalThis.self = origSelf;
+    globalThis.MessageChannel = origChannel;
+  }
+  const sr = 24_000;
+  // 400ms quiet noise (0.002) + 200ms speech (0.1) + 300ms quiet noise (0.002)
+  const samples = new Float32Array(Math.round(sr * 0.9));
+  for (let i = 0; i < samples.length; i++) samples[i] = (i % 2 === 0 ? 1 : -1) * 0.002;
+  const speechStart = Math.round(sr * 0.4);
+  const speechEnd = Math.round(sr * 0.6);
+  for (let i = speechStart; i < speechEnd; i++) samples[i] = (i % 2 === 0 ? 1 : -1) * 0.1;
+
+  const lead = mod.trimLeadingSilence(samples, sr, 0.008, 0.03);
+  assert.equal(lead.active, true);
+  assert.equal(lead.samples.length, samples.length - (speechStart - Math.round(sr * 0.03)));
+
+  const tail = mod.trimTrailingSilence(lead.samples, sr, 0.008, 0.06);
+  const expectedSpeechLen = Math.round(sr * (0.03 + 0.2 + 0.06));
+  assert.equal(tail.length, expectedSpeechLen);
+
+  // All-silent batch keeps only the 30ms pre-roll.
+  const silent = new Float32Array(Math.round(sr * 0.2)).fill(0.001);
+  const silentLead = mod.trimLeadingSilence(silent, sr, 0.008, 0.03);
+  assert.equal(silentLead.active, false);
+  assert.equal(silentLead.samples.length, Math.round(sr * 0.03));
+  assert.equal(mod.trimTrailingSilence(silent, sr, 0.008, 0.06).length, 0);
+});

@@ -132,7 +132,17 @@ function ensureTerminalPunctuation(text) {
   return `${text}.`;
 }
 
-export function prepareBundleText(text, rules = {}, framesAfterEosOverride = null) {
+export function classifyBoundary(text) {
+  const core = rstripChars(String(text ?? "").trim(), CLOSERS);
+  if (!core) return "continuation";
+  const last = core[core.length - 1];
+  if (TERMINAL_PUNCTUATION.has(last)) return "terminal";
+  if (WEAK_PUNCTUATION.has(last)) return "clause";
+  return "continuation";
+}
+
+export function prepareBundleText(text, rules = {}, framesAfterEosOverride = null, options = {}) {
+  const { preserveBoundary = false, continuation = false } = options;
   let value = String(text ?? "").trim();
   if (!value) return { text: "", framesAfterEos: 3 };
 
@@ -156,13 +166,13 @@ export function prepareBundleText(text, rules = {}, framesAfterEosOverride = nul
   }
   const wordCount = value.trim().split(/\s+/).filter(Boolean).length;
 
-  if (rules.capitalize_first_letter) {
+  if (rules.capitalize_first_letter && !continuation) {
     const chars = Array.from(value);
     if (chars.length && chars[0] !== chars[0].toUpperCase()) {
       value = chars[0].toUpperCase() + chars.slice(1).join("");
     }
   }
-  if (rules.append_terminal_punctuation) {
+  if (rules.append_terminal_punctuation && !(preserveBoundary && classifyBoundary(value) !== "terminal")) {
     value = ensureTerminalPunctuation(value);
   }
   if (rules.pad_with_spaces_for_short_inputs && value.trim().split(/\s+/).filter(Boolean).length < 5) {
@@ -175,56 +185,83 @@ export function prepareBundleText(text, rules = {}, framesAfterEosOverride = nul
   return { text: value, framesAfterEos };
 }
 
-function bestBoundarySplit(text, pattern) {
-  const midpoint = Math.floor(text.length / 2);
-  let best = -1;
-  let bestDistance = Infinity;
+const ABBREVIATION_END = /(?:^|[\s(\u00ab\u201c"'])(?:Mr|Mrs|Ms|Dr|Prof|St|Sr|Jr|Mt|Mme|Mlle|Mgr|\p{Lu})\.$/u;
+
+function splitByPattern(text, pattern, { skipAbbreviation = false } = {}) {
+  const parts = [];
+  let start = 0;
   for (const match of text.matchAll(pattern)) {
     const cut = match.index + match[0].length;
-    if (cut <= 0 || cut >= text.length) continue;
-    const distance = Math.abs(cut - midpoint);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = cut;
-    }
+    if (cut <= start || cut >= text.length) continue;
+    const head = text.slice(start, match.index).trim();
+    if (!head) continue;
+    if (skipAbbreviation && ABBREVIATION_END.test(head)) continue;
+    parts.push(head);
+    start = cut;
   }
-  return best;
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
 }
 
-export function splitByTokenBudget(text, tokenizer, rules = {}, maxTokens = 44) {
+export function splitByTokenBudget(text, tokenizer, rules = {}, maxTokens = 50) {
   const trimmed = String(text ?? "").trim();
   if (!trimmed) return [];
-  const prepared = prepareBundleText(trimmed, rules);
-  if (!prepared.text) return [];
-  if (tokenizer.encode(prepared.text).length <= maxTokens) {
+
+  const tokenCount = (candidate) => {
+    const prepared = prepareBundleText(candidate, rules, null, {
+      preserveBoundary: classifyBoundary(candidate) !== "terminal",
+    });
+    return prepared.text ? tokenizer.encode(prepared.text).length : 0;
+  };
+
+  if (tokenCount(trimmed) <= maxTokens) {
     return [trimmed];
   }
 
-  const chars = Array.from(trimmed);
-  if (chars.length <= 1) {
-    return [trimmed];
-  }
+  const splitAtomic = (segment, sepBefore = " ") => {
+    const value = segment.trim();
+    if (!value) return [];
+    if (tokenCount(value) <= maxTokens) return [{ text: value, sepBefore }];
 
-  let cut = bestBoundarySplit(trimmed, /(?<=[.!?…])\s+/gu);
-  if (cut < 0) cut = bestBoundarySplit(trimmed, /(?<=[;:,—–)\]])\s+/gu);
-  if (cut < 0) cut = bestBoundarySplit(trimmed, /\s+/gu);
+    const sentenceParts = splitByPattern(value, /(?<=[.!?…]["'\u201d\u2019)\]\u00bb]*)\s+/gu, { skipAbbreviation: true });
+    if (sentenceParts.length > 1) {
+      return sentenceParts.flatMap((part, i) => splitAtomic(part, i === 0 ? sepBefore : " "));
+    }
+    const clauseParts = splitByPattern(value, /(?<=[;:,—–)\]])\s+/gu);
+    if (clauseParts.length > 1) {
+      return clauseParts.flatMap((part, i) => splitAtomic(part, i === 0 ? sepBefore : " "));
+    }
+    const wordParts = splitByPattern(value, /\s+/gu);
+    if (wordParts.length > 1) {
+      return wordParts.flatMap((part, i) => splitAtomic(part, i === 0 ? sepBefore : " "));
+    }
 
-  let left;
-  let right;
-  if (cut > 0) {
-    left = trimmed.slice(0, cut).trim();
-    right = trimmed.slice(cut).trim();
-  }
-  if (!left || !right) {
+    const chars = Array.from(value);
+    if (chars.length <= 1) return [{ text: value, sepBefore }];
     const mid = Math.floor(chars.length / 2);
-    left = chars.slice(0, mid).join("").trim();
-    right = chars.slice(mid).join("").trim();
+    const left = chars.slice(0, mid).join("").trim();
+    const right = chars.slice(mid).join("").trim();
+    if (!left || !right) return [{ text: value, sepBefore }];
+    return [
+      ...splitAtomic(left, sepBefore),
+      ...splitAtomic(right, ""),
+    ];
+  };
+
+  const atomic = splitAtomic(trimmed);
+  const packed = [];
+  for (const piece of atomic) {
+    if (!packed.length) {
+      packed.push(piece.text);
+      continue;
+    }
+    const merged = `${packed[packed.length - 1]}${piece.sepBefore}${piece.text}`;
+    if (tokenCount(merged) <= maxTokens) {
+      packed[packed.length - 1] = merged;
+    } else {
+      packed.push(piece.text);
+    }
   }
-  if (!left || !right) {
-    return [trimmed];
-  }
-  return [
-    ...splitByTokenBudget(left, tokenizer, rules, maxTokens),
-    ...splitByTokenBudget(right, tokenizer, rules, maxTokens),
-  ];
+  return packed;
 }
