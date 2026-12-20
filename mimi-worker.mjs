@@ -49,8 +49,7 @@ let cumulativeSeconds = 0;
 let chunkDurationSeconds = 0;
 let charsPerSec = 15;
 let currentChunk = null; // { from, weights, chunkChars, startSeconds, estimatedDuration }
-let awaitingSpeech = true;
-let preRoll = null;
+let subchunkTrimmer = null;
 
 function float16Tensor(u16, dims) {
   const data = hasFloat16Array ? new Float16Array(u16.buffer, u16.byteOffset, u16.length) : u16;
@@ -120,6 +119,107 @@ export function trimTrailingSilence(samples, sampleRate, threshold = SILENCE_THR
   return samples.subarray(0, 0);
 }
 
+function concatF32(a, b) {
+  if (!a?.length) return b;
+  if (!b?.length) return a;
+  const out = new Float32Array(a.length + b.length);
+  out.set(a);
+  out.set(b, a.length);
+  return out;
+}
+
+function lastActiveEnd(samples, sampleRate, threshold = SILENCE_THRESHOLD) {
+  const win = Math.max(1, Math.round(sampleRate * SILENCE_WINDOW_SECONDS));
+  for (let i = samples.length - win; i >= 0; i -= win) {
+    if (windowRms(samples, i, win) >= threshold) {
+      return i + win;
+    }
+  }
+  return 0;
+}
+
+export function createSubchunkTrimmer(sampleRate, {
+  threshold = SILENCE_THRESHOLD,
+  headKeepSeconds = HEAD_KEEP_SECONDS,
+  tailKeepSeconds = TAIL_KEEP_SECONDS,
+} = {}) {
+  const tailKeep = Math.max(0, Math.round(sampleRate * tailKeepSeconds));
+  let awaitingSpeech = true;
+  let needFadeIn = false;
+  let preRoll = null;
+  let heldSilence = null;
+
+  return {
+    push(pcm, { fadeIn = false, fadeOut = false } = {}) {
+      let clip = pcm;
+      if (awaitingSpeech) {
+        const input = concatF32(preRoll, clip);
+        const lead = trimLeadingSilence(input, sampleRate, threshold, headKeepSeconds);
+        if (lead.active) {
+          awaitingSpeech = false;
+          needFadeIn = true;
+          preRoll = null;
+          clip = lead.samples === input ? input : lead.samples.slice();
+        } else if (fadeOut) {
+          awaitingSpeech = false;
+          needFadeIn = false;
+          preRoll = null;
+          heldSilence = null;
+          const out = lead.samples.slice();
+          applyEdgeFade(out, sampleRate, true, true);
+          return out.length ? out : null;
+        } else {
+          preRoll = lead.samples.slice();
+          return null;
+        }
+      }
+
+      const activeEnd = lastActiveEnd(clip, sampleRate, threshold);
+      if (activeEnd > 0) {
+        const speech = concatF32(heldSilence, clip.subarray(0, activeEnd));
+        const tail = clip.subarray(activeEnd);
+        if (fadeOut) {
+          heldSilence = null;
+          const keep = Math.min(tail.length, tailKeep);
+          const out = keep ? concatF32(speech, tail.subarray(0, keep)).slice() : speech.slice();
+          applyEdgeFade(out, sampleRate, needFadeIn || fadeIn, true);
+          needFadeIn = false;
+          return out.length ? out : null;
+        }
+        heldSilence = tail.length ? tail.slice() : null;
+        const out = speech.slice();
+        applyEdgeFade(out, sampleRate, needFadeIn || fadeIn, false);
+        needFadeIn = false;
+        return out.length ? out : null;
+      }
+
+      const combinedTail = concatF32(heldSilence, clip);
+      if (fadeOut) {
+        heldSilence = null;
+        const keep = Math.min(combinedTail.length, tailKeep);
+        if (!keep) return null;
+        const out = combinedTail.subarray(0, keep).slice();
+        applyEdgeFade(out, sampleRate, needFadeIn || fadeIn, true);
+        needFadeIn = false;
+        return out;
+      }
+      heldSilence = combinedTail?.length ? combinedTail.slice() : null;
+      return null;
+    },
+    flush() {
+      const pending = awaitingSpeech ? preRoll : (heldSilence ? heldSilence.subarray(0, Math.min(heldSilence.length, tailKeep)) : null);
+      awaitingSpeech = true;
+      needFadeIn = false;
+      preRoll = null;
+      heldSilence = null;
+      if (!pending?.length) return null;
+      const out = pending.slice();
+      applyEdgeFade(out, sampleRate, false, true);
+      return out;
+    },
+  };
+}
+
 function disposeTensorMap(map, skipSet) {
   if (!map) return;
   for (const tensor of Object.values(map)) {
@@ -130,8 +230,7 @@ function disposeTensorMap(map, skipSet) {
 }
 
 function clearMimiState() {
-  awaitingSpeech = true;
-  preRoll = null;
+  subchunkTrimmer = null;
   if (!mimiState) return;
   disposeTensorMap(mimiState.feeds, mimiState.initialSet);
   mimiState = null;
@@ -270,6 +369,7 @@ async function handlePortMessage(msg) {
       clearMimiState();
       if (!loadedMimi) throw new Error("Mimi decoder is not loaded.");
       mimiState = createInitialMimiState(loadedMimi.mimiInit);
+      subchunkTrimmer = createSubchunkTrimmer(currentSampleRate);
       return;
     }
 
@@ -292,38 +392,9 @@ async function handlePortMessage(msg) {
       mimiState.feeds = nextFeeds;
 
       if (runId > stoppedUpTo && runId === activeRunId) {
-        let clip = pcm;
-        let applyFadeIn = false;
-        let trimTail = msg.fadeOut;
-        if (awaitingSpeech) {
-          let input = clip;
-          if (preRoll?.length) {
-            input = new Float32Array(preRoll.length + clip.length);
-            input.set(preRoll);
-            input.set(clip, preRoll.length);
-          }
-          const lead = trimLeadingSilence(input, currentSampleRate);
-          if (lead.active) {
-            awaitingSpeech = false;
-            preRoll = null;
-            clip = lead.samples === input ? input : lead.samples.slice();
-            applyFadeIn = true;
-          } else if (msg.fadeOut) {
-            awaitingSpeech = false;
-            preRoll = null;
-            clip = lead.samples.slice();
-            applyFadeIn = true;
-            trimTail = false;
-          } else {
-            preRoll = lead.samples.slice();
-            clip = null;
-          }
-        }
-        if (clip && trimTail) {
-          clip = trimTrailingSilence(clip, currentSampleRate);
-        }
+        subchunkTrimmer ??= createSubchunkTrimmer(currentSampleRate);
+        const clip = subchunkTrimmer.push(pcm, { fadeIn: msg.fadeIn, fadeOut: msg.fadeOut });
         if (clip?.length) {
-          applyEdgeFade(clip, currentSampleRate, applyFadeIn || (msg.fadeIn && !awaitingSpeech), msg.fadeOut);
           emitAudio(runId, msg.chunkIndex, stretcher.process(clip));
         }
         if (msg.fadeOut && Number.isFinite(msg.pauseSeconds) && msg.pauseSeconds > 0) {
@@ -345,6 +416,10 @@ async function handlePortMessage(msg) {
     }
 
     if (msg.type === "chunk-end") {
+      if (subchunkTrimmer) {
+        const trailing = subchunkTrimmer.flush();
+        if (trailing?.length) emitAudio(runId, msg.chunkIndex, stretcher.process(trailing));
+      }
       if (msg.isLast) {
         emitAudio(runId, msg.chunkIndex, stretcher.flush());
       } else if (!msg.subchunkPauses) {

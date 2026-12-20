@@ -256,4 +256,109 @@ test("mimi-worker trimLeadingSilence and trimTrailingSilence keep safety margins
   assert.equal(silentLead.active, false);
   assert.equal(silentLead.samples.length, Math.round(sr * 0.03));
   assert.equal(mod.trimTrailingSilence(silent, sr, 0.008, 0.06).length, 0);
+
+  // Cross-batch trailing silence trimming must not depend on final decode-batch alignment.
+  const fill = (len, amp) => {
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) out[i] = (i % 2 === 0 ? 1 : -1) * amp;
+    return out;
+  };
+  const concatAll = (parts) => {
+    const out = new Float32Array(parts.reduce((s, p) => s + p.length, 0));
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  };
+  const trimmerA = mod.createSubchunkTrimmer(sr, { threshold: 0.008, headKeepSeconds: 0.03, tailKeepSeconds: 0.06 });
+  const batch1 = concatAll([fill(Math.round(sr * 0.1), 0.1), fill(Math.round(sr * 0.32), 0.001)]);
+  const batch2 = fill(Math.round(sr * 0.08), 0.001); // 1 silent final frame
+  const outA = concatAll([
+    trimmerA.push(batch1, { fadeIn: true, fadeOut: false }),
+    trimmerA.push(batch2, { fadeIn: false, fadeOut: true }),
+  ].filter(Boolean));
+  assert.equal(outA.length, Math.round(sr * (0.1 + 0.06)));
+
+  const trimmerB = mod.createSubchunkTrimmer(sr, { threshold: 0.008, headKeepSeconds: 0.03, tailKeepSeconds: 0.06 });
+  const singleBatch = concatAll([fill(Math.round(sr * 0.1), 0.1), fill(Math.round(sr * 0.4), 0.001)]);
+  const outB = trimmerB.push(singleBatch, { fadeIn: true, fadeOut: true });
+  assert.equal(outB.length, outA.length);
+
+  // Internal silence spanning batches is preserved verbatim once speech resumes.
+  const trimmerC = mod.createSubchunkTrimmer(sr, { threshold: 0.008, headKeepSeconds: 0.03, tailKeepSeconds: 0.06 });
+  const c1 = concatAll([fill(Math.round(sr * 0.1), 0.1), fill(Math.round(sr * 0.2), 0.001)]);
+  const c2 = fill(Math.round(sr * 0.2), 0.001);
+  const c3 = concatAll([fill(Math.round(sr * 0.1), 0.1), fill(Math.round(sr * 0.2), 0.001)]);
+  const outC = concatAll([
+    trimmerC.push(c1, { fadeIn: true, fadeOut: false }),
+    trimmerC.push(c2, { fadeIn: false, fadeOut: false }),
+    trimmerC.push(c3, { fadeIn: false, fadeOut: true }),
+  ].filter(Boolean));
+  assert.equal(outC.length, Math.round(sr * (0.1 + 0.4 + 0.1 + 0.06)));
 });
+
+test("splitByTokenBudget accounts for uncapitalized continuation tokens and preserves initials in word fallback", () => {
+  // Lowercase "▁word" splits into 2 tokens while capitalized "▁Word" is 1 token.
+  const tok = new SentencePieceTokenizer({
+    unk: 0,
+    byte_fallback: true,
+    add_dummy_prefix: true,
+    remove_extra_whitespaces: false,
+    pieces: [
+      ["<unk>", 0, 2],
+      ["\u2581", -2.0, 1],
+      ["\u2581Word", -1.0, 1],
+      ["\u2581w", -1.5, 1],
+      ["ord", -1.5, 1],
+      ["\u2581one", -1.0, 1],
+      ["\u2581two", -1.0, 1],
+      ["\u2581J", -1.0, 1],
+      ["\u2581K", -1.0, 1],
+      ["\u2581Rowling", -1.0, 1],
+      [".", -1.0, 1],
+      [",", -1.0, 1],
+    ],
+  });
+  const rules = { capitalize_first_letter: true, append_terminal_punctuation: true };
+  // "word one two" is 3 tokens capitalized, 4 tokens uncapitalized, 5 tokens uncapitalized with ".".
+  const pieces = splitByTokenBudget("word one two", tok, rules, 4);
+  assert.ok(pieces.length > 1);
+  for (const piece of pieces) {
+    const cap = prepareBundleText(piece, rules, null, { preserveBoundary: true, continuation: false }).text;
+    const lower = prepareBundleText(piece, rules, null, { preserveBoundary: true, continuation: true }).text;
+    const term = prepareBundleText(piece, rules, null, { preserveBoundary: false, continuation: true }).text;
+    assert.ok(tok.encode(cap).length <= 4, `capitalized exceeded budget: ${cap}`);
+    assert.ok(tok.encode(lower).length <= 4, `continuation exceeded budget: ${lower}`);
+    assert.ok(tok.encode(term).length <= 4, `terminal exceeded budget: ${term}`);
+  }
+
+  // Word-fallback split must keep "J. K. Rowling" fused rather than ending a piece on "J. K.".
+  const nameLine = "one two one two J. K. Rowling one two";
+  const namePieces = splitByTokenBudget(nameLine, tok, { append_terminal_punctuation: true }, 6);
+  for (const piece of namePieces) {
+    assert.ok(!/\bJ\.(?:\s*K\.)?$/.test(piece), `split inside initials: ${piece}`);
+  }
+  assert.equal(namePieces.join(" "), nameLine);
+});
+
+test("planNarration marks paragraphEnd on headings/lists and respects packLimit without splitting medium sentences", async () => {
+  const { planNarration } = await import("../chunks.mjs");
+  const doc = "Why the pauses mattered\n\nWarm socks\n\nListeners noticed immediately.";
+  const headingPlan = planNarration(doc, { language: "en", firstLimit: 500, limit: 500, packLimit: 180 });
+  assert.equal(headingPlan.chunks.length, 3);
+  assert.equal(headingPlan.chunks[0].paragraphEnd, true);
+  assert.equal(headingPlan.chunks[1].paragraphEnd, true);
+  assert.equal(headingPlan.chunks[2].paragraphEnd, true);
+
+  // Multiple short sentences stop packing at packLimit (180), while a 260-char sentence stays whole.
+  const medium = "A single medium sentence that is definitely longer than one hundred eighty characters but well under five hundred characters should stay intact without getting chopped mid-phrase at an arbitrary space inside the paragraph, preserving natural prosody.";
+  assert.ok(medium.length > 180 && medium.length < 500);
+  const short1 = "First short sentence right here.";
+  const short2 = "Second short sentence right here.";
+  const packed = planNarration(`${short1} ${short2} ${medium}`, { language: "en", firstLimit: 500, limit: 500, packLimit: 180 });
+  assert.equal(packed.chunks.length, 2);
+  assert.equal(packed.chunks[0].text, `${short1} ${short2}`);
+  assert.equal(Boolean(packed.chunks[0].paragraphEnd), false);
+  assert.equal(packed.chunks[1].text, medium);
+  assert.equal(packed.chunks[1].paragraphEnd, true);
+});
+
