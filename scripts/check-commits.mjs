@@ -14,9 +14,16 @@ const types = ["feat", "fix", "refactor", "docs", "test", "chore"];
 // host allowlist, and the resource caps live in these modules, and every change to them comes with a test.
 export const guarded = ["article.mjs", "isolate.mjs", "isolated-worker.mjs", "csp.mjs", "server.mjs", "model-assets.mjs"];
 
+// release-please (.github/workflows/release.yml) commits and opens pull requests on its own: its release
+// commit, which only bumps the version and the changelog, and its release branch skip the rules for people.
+const releaseFiles = ["CHANGELOG.md", "package.json", "package-lock.json", ".release-please-manifest.json"];
+const releaseSubject = /^chore\(main\): release(?: [a-z0-9@/._-]+)? \d+\.\d+\.\d+\S*(?: \(#\d+\))?$/;
+const releaseBranch = /^release-please--branches--main(?:--|$)/;
+
 export function commitProblems(message, files = []) {
   const problems = [];
   const lines = message.split("\n");
+  if (releaseSubject.test(lines[0]) && files.length && files.every(file => releaseFiles.includes(file))) return problems;
   if (!new RegExp(`^(?:${types.join("|")})(?:\\([a-z0-9-]+\\))?!?: \\S`).test(lines[0])) {
     problems.push(`subject needs a type prefix (${types.join(", ")}), e.g. "fix(scope): imperative summary"`);
   }
@@ -33,12 +40,12 @@ export function commitProblems(message, files = []) {
 }
 
 export function branchProblems(name) {
-  return new RegExp(`^(?:${types.join("|")})/[a-z0-9][a-z0-9-]*$`).test(name)
+  return releaseBranch.test(name) || new RegExp(`^(?:${types.join("|")})/[a-z0-9][a-z0-9-]*$`).test(name)
     ? [] : [`branch "${name}" should be named <type>/<slug>, e.g. fix/spool-limit`];
 }
 
-export function pullRequestProblems(body) {
-  return /^Tests: \S/m.test(body ?? "") ? [] : ['pull request description needs a "Tests:" line listing the checks that were run'];
+export function pullRequestProblems(body, branch = "") {
+  return releaseBranch.test(branch) || /^Tests: \S/m.test(body ?? "") ? [] : ['pull request description needs a "Tests:" line listing the checks that were run'];
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -63,7 +70,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       const problems = commitProblems(git("log", "-1", "--format=%B", sha), lines(git("show", "--name-only", "--format=", sha)));
       for (const problem of problems) failures.push(`${sha.slice(0, 7)}: ${problem}`);
     }
-    if (process.env.HEAD_REF) failures.push(...branchProblems(process.env.HEAD_REF), ...pullRequestProblems(process.env.PR_BODY));
+    if (process.env.HEAD_REF) failures.push(...branchProblems(process.env.HEAD_REF), ...pullRequestProblems(process.env.PR_BODY, process.env.HEAD_REF));
     checked = known ? `${base.slice(0, 7)}..${head.slice(0, 7)}` : head.slice(0, 7);
   }
   if (failures.length) {

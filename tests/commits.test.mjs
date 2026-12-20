@@ -33,6 +33,22 @@ test("changes to the untrusted-input and resource-cap modules come with a test c
   assert.deepEqual(commitProblems(message, ["speech-text.mjs", "main.js"]), []);
 });
 
+test("release-please's release commit and branch skip the conventions, and nothing else does", () => {
+  const files = ["CHANGELOG.md", "package.json", "package-lock.json", ".release-please-manifest.json"];
+  for (const subject of ["chore(main): release 1.0.1", "chore(main): release 1.1.0 (#42)", "chore(main): release tts 2.0.0-rc.1"]) {
+    assert.deepEqual(commitProblems(subject + "\n", files), [], subject);
+  }
+  // Without files (no diff to judge) or with any other file, a release subject gets the usual rules.
+  assert.equal(commitProblems("chore(main): release 1.0.1\n").length, 1);
+  assert.match(commitProblems("chore(main): release 1.0.1\n", [...files, "server.mjs"]).join(), /Tests:[\s\S]*server\.mjs changed without/);
+  assert.equal(commitProblems("chore: release 1.0.1\n", files).length, 1);
+  assert.deepEqual(branchProblems("release-please--branches--main"), []);
+  assert.deepEqual(branchProblems("release-please--branches--main--components--tts"), []);
+  assert.equal(branchProblems("release-please--branches--feature").length, 1);
+  assert.deepEqual(pullRequestProblems(":robot: I have created a release", "release-please--branches--main"), []);
+  assert.equal(pullRequestProblems(":robot: I have created a release", "chore/release").length, 1);
+});
+
 test("pull requests need a <type>/<slug> branch and a Tests: line", () => {
   for (const name of ["fix/spool-limit", "feat/voices", "chore/agent-text-audit"]) assert.deepEqual(branchProblems(name), [], name);
   for (const name of ["main", "spool-limit", "fix/Spool", "bugfix/x", "fix/", "fix/a/b"]) assert.equal(branchProblems(name).length, 1, name);
