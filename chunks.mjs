@@ -77,8 +77,16 @@ export function planNarration(original, { language = "en", firstLimit = 220, lim
       // Advance an offset: re-slicing the remainder for every piece was quadratic in sentence length.
       let at = 0;
       while (value.length - at > capacity()) {
-        let cut = value.slice(at, at + capacity() + 1).lastIndexOf(" ");
-        if (cut <= 0) cut = capacity();
+        const cap = capacity();
+        const slice = value.slice(at, at + cap + 1);
+        let cut = -1;
+        const minClauseCut = Math.floor(cap * 0.4);
+        for (const match of slice.matchAll(/[;:,—–]\s/g)) {
+          const end = match.index + 1;
+          if (end >= minClauseCut && end <= cap) cut = end;
+        }
+        if (cut <= 0) cut = slice.lastIndexOf(" ");
+        if (cut <= 0) cut = cap;
         add(index[at], index[at + cut - 1] + 1, value.slice(at, at + cut));
         flush();
         at += value[at + cut] === " " ? cut + 1 : cut;

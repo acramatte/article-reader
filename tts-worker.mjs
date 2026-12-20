@@ -1,6 +1,6 @@
 import * as ort from "onnxruntime-web/wasm";
 import { planNarration } from "./chunks.mjs";
-import { SentencePieceTokenizer, prepareBundleText, splitByTokenBudget } from "./sentencepiece.mjs";
+import { SentencePieceTokenizer, classifyBoundary, prepareBundleText, splitByTokenBudget } from "./sentencepiece.mjs";
 import { applyKvDelta, initLayerKvFromVoice, parseVoiceKv } from "./pocket-tts-binary.mjs";
 import { fetchCachedAsset } from "./model-cache.mjs";
 import { MAX_TEXT_CHARS } from "./tts-catalog.mjs";
@@ -17,9 +17,14 @@ if (isWorker) {
 }
 
 const SENTENCE_PAUSE_CHARS = 12;
-const FIRST_CHUNK_LIMIT = 100;
-const CHUNK_LIMIT = 180;
-const MAX_TOKENS_PER_SUBCHUNK = 44;
+const FIRST_CHUNK_LIMIT = 500;
+const CHUNK_LIMIT = 500;
+const DEFAULT_MAX_TOKENS_PER_SUBCHUNK = 50;
+const PAUSE_SECONDS_BY_BOUNDARY = {
+  terminal: 0.38,
+  clause: 0.14,
+  continuation: 0,
+};
 const HIGH_WATER_SECONDS = 30;
 const LOW_WATER_SECONDS = 20;
 const FIRST_MIMI_BATCHES = [6, 6, 6, 8];
@@ -374,7 +379,7 @@ async function ensureLoaded({ bundle, voice, modelBaseUrl, revision, isPreload =
   }
 }
 
-async function synthesizeSubChunk(text, bundleObj, voiceKv, runId, { isFirstSubChunk, onLatentBatch }) {
+async function synthesizeSubChunk(text, bundleObj, voiceKv, runId, { isFirstSubChunk, boundary = "terminal", isContinuation = false, onLatentBatch }) {
   const { meta, tokenizer, sessions } = bundleObj;
   const {
     latent_dim: latentDim,
@@ -389,7 +394,14 @@ async function synthesizeSubChunk(text, bundleObj, voiceKv, runId, { isFirstSubC
     text: textRules,
   } = meta;
 
-  const { text: prepared, framesAfterEos } = prepareBundleText(text, textRules, framesAfterEosOverride);
+  const isTerminal = boundary === "terminal";
+  const resolvedFramesAfterEos = framesAfterEosOverride != null
+    ? framesAfterEosOverride
+    : (isTerminal ? 2 : 1);
+  const { text: prepared, framesAfterEos } = prepareBundleText(text, textRules, resolvedFramesAfterEos, {
+    preserveBoundary: !isTerminal,
+    continuation: isContinuation,
+  });
   if (!prepared) return;
   const ids = tokenizer.encode(prepared);
   if (!ids.length) return;
@@ -599,6 +611,8 @@ async function runNarration(message) {
     const frameSeconds = samplesPerFrame / sampleRate;
     mimiPort.postMessage({ type: "run-begin", runId, speed, sampleRate, startSeconds });
     let firstSubChunk = true;
+    let prevBoundary = null;
+    const maxTokens = Math.max(1, loaded.bundle.meta.max_tokens || DEFAULT_MAX_TOKENS_PER_SUBCHUNK);
 
     try {
       for (let chunkIndex = Math.max(0, startChunk); chunkIndex < plan.chunks.length; chunkIndex++) {
@@ -623,25 +637,42 @@ async function runNarration(message) {
           chunk.text,
           loaded.bundle.tokenizer,
           loaded.bundle.meta.text,
-          MAX_TOKENS_PER_SUBCHUNK,
+          maxTokens,
         );
 
-        for (const subChunk of subChunks) {
+        for (let subIndex = 0; subIndex < subChunks.length; subIndex++) {
+          const subChunk = subChunks[subIndex];
           if (activeRunId !== runId) return;
           await waitForDemand(runId);
           if (activeRunId !== runId) return;
+          const boundary = classifyBoundary(subChunk);
+          const isContinuation = prevBoundary !== null && prevBoundary !== "terminal";
+          const isLastSubChunk = isLast && subIndex === subChunks.length - 1;
+          const pauseSeconds = isLastSubChunk ? 0 : (PAUSE_SECONDS_BY_BOUNDARY[boundary] ?? 0);
           mimiPort.postMessage({ type: "subchunk-reset", runId });
           await synthesizeSubChunk(subChunk, loaded.bundle, loaded.voiceKv, runId, {
             isFirstSubChunk: firstSubChunk,
+            boundary,
+            isContinuation,
             onLatentBatch: ({ packed, count, fadeIn, fadeOut }) => {
               if (activeRunId !== runId) return;
               bufferedAheadSeconds += (count * frameSeconds) / speed;
               mimiPort.postMessage(
-                { type: "decode-batch", runId, chunkIndex, count, latents: packed.buffer, fadeIn, fadeOut },
+                {
+                  type: "decode-batch",
+                  runId,
+                  chunkIndex,
+                  count,
+                  latents: packed.buffer,
+                  fadeIn,
+                  fadeOut,
+                  ...(fadeOut ? { pauseSeconds } : null),
+                },
                 [packed.buffer],
               );
             },
           });
+          prevBoundary = boundary;
           firstSubChunk = false;
         }
 
@@ -655,6 +686,7 @@ async function runNarration(message) {
           isLast,
           from: sentenceIndexes[0],
           weights,
+          subchunkPauses: true,
         });
       }
 

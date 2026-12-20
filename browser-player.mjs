@@ -12,7 +12,7 @@ const TRANSITIONS = {
 
 const ACTIVE = ["loading", "generating", "playing", "paused"];
 const PLAYABLE = ["generating", "playing"];
-const INITIAL_PREBUFFER_SECONDS = 0.9;
+const INITIAL_PREBUFFER_SECONDS = 0.6;
 const REBUFFER_TARGET_SECONDS = 0.96;
 const SCHEDULE_LEAD_SECONDS = 0.04;
 const TICK_MS = 200;
