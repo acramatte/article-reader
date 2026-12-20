@@ -160,3 +160,16 @@
     }
     @media (max-width: 360px) { h1 { font-size: 1.85rem; } }
     @media (prefers-reduced-motion: reduce) { .hero, h1, .intro, .hero-copy { transition: none; } #workspace { animation: none; } }
+    .history { width: 100%; max-width: var(--url-width); margin: 4px auto 0; padding: 0; border: 0; text-align: left; }
+    .history summary { font-size: .85rem; min-height: 44px; padding: 10px 0; }
+    #history-list { list-style: none; margin: 0; padding: 0; border: 1px solid #d2dfdb; border-radius: 12px; background: white; overflow: hidden; }
+    #history-list li { display: flex; align-items: stretch; border-top: 1px solid #e3ebe7; }
+    #history-list li:first-child { border-top: 0; }
+    .history-open { flex: 1; min-width: 0; display: grid; gap: 2px; text-align: left; background: white; color: #172c31; border: 0; border-radius: 0; padding: 10px 14px; }
+    .history-open:hover:not(:disabled) { background: #f3f6f5; }
+    .history-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .history-meta { font-size: .8rem; color: #53676b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .history-remove { flex-shrink: 0; width: 44px; padding: 0; background: white; color: #53676b; border: 0; border-left: 1px solid #e3ebe7; border-radius: 0; font-size: 1.2rem; }
+    .history-remove:hover:not(:disabled) { color: #8c4226; background: #f3f6f5; }
+    #history-clear { padding: 10px 0 0; }
+    .history .hint { margin: 4px 0 0; }
