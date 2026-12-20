@@ -12,6 +12,8 @@ test("URL auto-start, pause/resume, Stop → Read again generates the editor tex
   });
   await page.goto("/");
   await expect(page.locator("#workspace")).toBeHidden();
+  // Enter submits only once the voices have loaded and Read is enabled.
+  await expect(page.locator("#read-url")).toBeEnabled();
   await page.getByLabel("Webpage URL").fill("https://example.com/article");
   await page.getByLabel("Webpage URL").press("Enter");
   await expect(page.locator("#status")).toHaveText("Playing", { timeout: 120_000 });
