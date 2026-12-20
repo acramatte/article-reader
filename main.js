@@ -4,9 +4,11 @@ import { NarrationHighlight } from "./narration-highlight.mjs";
 import { controls, hasText, isActive, settle, status as playerStatus } from "./reader-mode.mjs";
 import { PlaybackBookmark } from "./public/streaming-state.js";
 import { loadTtsSettings } from "./public/tts-settings.js";
+import { ArticleHistory } from "./public/article-history.js";
 
 const bookmarkReady = Promise.resolve(new PlaybackBookmark());
 const engine = new BrowserTtsEngine();
+const articleHistory = new ArticleHistory();
 
 const $ = (selector) => document.querySelector(selector);
 const textArea = $("#text");
@@ -55,9 +57,51 @@ function renderControls() {
   if (!view.playback) $("#diagnostics").hidden = true;
   if ($("#fallback-advice").hidden === view.advice) $("#fallback-advice").hidden = !view.advice;
   $("#paste-fallback").classList.toggle("recommended", view.advice);
+  for (const button of $("#history").querySelectorAll("button")) setDisabled(button, view.locked);
+}
+
+// Newest first; each entry reopens the stored text without fetching the page again.
+function renderHistory(entries) {
+  $("#history").hidden = entries.length === 0;
+  $("#history-list").replaceChildren(...entries.map((entry) => {
+    const item = document.createElement("li");
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "history-open";
+    open.dataset.url = entry.url;
+    const title = document.createElement("span");
+    title.className = "history-title";
+    title.textContent = entry.title || entry.url;
+    const meta = document.createElement("span");
+    meta.className = "history-meta";
+    const date = new Date(entry.fetchedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    meta.textContent = `${new URL(entry.url).hostname} · ${date}`;
+    open.append(title, meta);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "history-remove";
+    remove.dataset.remove = entry.url;
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", `Remove “${title.textContent}” from history`);
+    item.append(open, remove);
+    return item;
+  }));
+  renderControls();
+}
+
+function openHistory(url) {
+  const entry = articleHistory.get(url);
+  if (active || !reader.ready || !entry) return;
+  article = { title: entry.title, byline: entry.byline, url: entry.url };
+  $("#url").value = entry.url;
+  textArea.value = entry.text;
+  renderHistory(articleHistory.remember(entry));
+  revealWorkspace();
+  read(false);
 }
 
 function revealWorkspace() {
+  $("#history").open = false;
   $("#workspace").hidden = false;
   $("#reader").classList.add("is-revealed");
 }
@@ -190,6 +234,7 @@ function read(fromUrl) {
         }
         textArea.value = text = extracted.text;
         article = { title: extracted.title, byline: extracted.byline, url: extracted.url };
+        renderHistory(articleHistory.remember({ ...article, text }));
         reader.mode = "article";
         reader.hasRead = true;
         showNarratedText(text);
@@ -219,6 +264,20 @@ updateUrlPlaceholder();
 $("#url-form").addEventListener("submit", (event) => { event.preventDefault(); read(true); });
 $("#read-start").addEventListener("click", () => read(false));
 $("#paste-fallback").addEventListener("click", openFallback);
+$("#history-list").addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button || active) return;
+  if (button.dataset.url) { openHistory(button.dataset.url); return; }
+  const index = [...$("#history-list").children].indexOf(button.closest("li"));
+  renderHistory(articleHistory.remove(button.dataset.remove));
+  const next = $("#history-list").children[Math.min(index, $("#history-list").children.length - 1)];
+  (next ? next.querySelector(".history-open") : $("#url")).focus();
+});
+$("#history-clear").addEventListener("click", () => {
+  if (active) return;
+  renderHistory(articleHistory.clear());
+  $("#url").focus();
+});
 $("#editor").addEventListener("toggle", () => {
   const expanded = String($("#editor").open);
   if ($("#paste-fallback").getAttribute("aria-expanded") !== expanded) $("#paste-fallback").setAttribute("aria-expanded", expanded);
@@ -239,7 +298,8 @@ $("#voice").addEventListener("change", () => {
   if (reader.ready) engine.preload($("#voice").value);
 });
 $("#speed").addEventListener("change", updateSettingsSummary);
-renderControls();
+renderHistory(articleHistory.list());
+$("#history").open = $("#workspace").hidden;
 $("#pause").addEventListener("click", () => void narrator?.togglePause());
 $("#stop").addEventListener("click", async () => {
   await narrator?.shutdown();

@@ -38,7 +38,7 @@ For hot-reload development, [run Node and Vite separately](docs/development.md#d
 - JS-heavy or paywalled pages may not extract; inline ads or consent text can remain. Only public HTTP/HTTPS article URLs are accepted.
 - Speech preparation is deliberately limited to English and French. There is no French male voice, translation, or guaranteed pronunciation of every number, identifier, or abbreviation.
 - Synthesis performance depends on the user’s device CPU (single-threaded WASM so plain HTTP VPN works without cross-origin isolation).
-- Saved bookmarks live in `localStorage` for one playback tab; cross-tab coordination and offline article extraction are not provided.
+- Saved bookmarks and the **Recently read** history (last 20 extracted articles, with their text) live in `localStorage` for one playback tab; cross-tab coordination and offline article extraction are not provided.
 
 **Do not expose the app publicly as-is.** It has no built-in user authentication or per-user rate limits. Keep the reader behind a VPN or another access-control layer. The reader answers only to IP literals, `localhost`, and names listed in `ALLOWED_HOSTS` (blocking DNS-rebinding pages), and serves a strict Content-Security-Policy, including in development. See the [deployment runbook](docs/deployment.md).
 
