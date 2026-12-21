@@ -7,7 +7,7 @@ const valid = (entry) => {
   if (typeof entry.title !== "string" || entry.title.length > 200) return false;
   if (typeof entry.byline !== "string" || entry.byline.length > 500) return false;
   if (typeof entry.text !== "string" || !entry.text.trim() || entry.text.length > MAX_TEXT) return false;
-  if (!Number.isFinite(entry.fetchedAt)) return false;
+  if (!Number.isFinite(entry.fetchedAt) || typeof entry.url !== "string") return false;
   try {
     const parsed = new URL(entry.url);
     return ["http:", "https:"].includes(parsed.protocol) && !parsed.username && !parsed.password;
@@ -16,8 +16,8 @@ const valid = (entry) => {
   }
 };
 
-// Articles this browser has extracted, newest first, keyed by URL. They stay in localStorage only,
-// with their text, so reopening one needs no new fetch. When storage is full the oldest go first.
+// Articles this browser has extracted, most recently read first, keyed by URL. They stay in localStorage
+// only, with their text, so reopening one needs no new fetch. When storage is full the oldest go first.
 export class ArticleHistory {
   constructor({ storage = () => localStorage, now = Date.now, limit = HISTORY_LIMIT } = {}) {
     Object.assign(this, { storage, now, limit });
@@ -26,7 +26,9 @@ export class ArticleHistory {
   list() {
     try {
       const entries = JSON.parse(this.storage().getItem(HISTORY_KEY) ?? "[]");
-      return Array.isArray(entries) ? entries.filter(valid) : [];
+      if (!Array.isArray(entries)) return [];
+      const seen = new Set();
+      return entries.filter((entry) => valid(entry) && !seen.has(entry.url) && seen.add(entry.url)).slice(0, this.limit);
     } catch {
       return [];
     }
@@ -36,8 +38,9 @@ export class ArticleHistory {
     return this.list().find((entry) => entry.url === url) ?? null;
   }
 
-  remember({ url, title, byline, text }) {
-    const entry = { url, title: title.slice(0, 200), byline: byline.slice(0, 500), text, fetchedAt: this.now() };
+  // Moves the article to the top. A reopened entry passes its own fetchedAt back, so the date stays the fetch's.
+  remember({ url, title, byline, text, fetchedAt = this.now() }) {
+    const entry = { url, title: title.slice(0, 200), byline: byline.slice(0, 500), text, fetchedAt };
     if (!valid(entry)) return this.list();
     return this.#save([entry, ...this.list().filter((other) => other.url !== url)].slice(0, this.limit));
   }

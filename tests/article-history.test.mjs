@@ -75,3 +75,20 @@ test("unavailable storage reads as an empty history and never throws", () => {
   assert.deepEqual(history.remember(article(1)), []);
   assert.deepEqual(history.clear(), []);
 });
+
+test("an entry passed back with its fetch date keeps it while moving to the top", () => {
+  const { history } = fixture();
+  history.remember(article(1));
+  history.remember(article(2));
+  const [, first] = history.list();
+  const entries = history.remember(first);
+  assert.equal(entries[0].url, "https://example.com/1");
+  assert.equal(entries[0].fetchedAt, first.fetchedAt);
+});
+
+test("list() keeps only string URLs, the first entry per URL and at most the limit", () => {
+  const { history, items } = fixture({ limit: 3 });
+  const stored = (n, extra = {}) => ({ ...article(n), fetchedAt: n, ...extra });
+  items.set(HISTORY_KEY, JSON.stringify([stored(1, { url: ["https://example.com/1"] }), stored(2), stored(2, { title: "Duplicate" }), stored(3), stored(4), stored(5)]));
+  assert.deepEqual(history.list().map((entry) => entry.title), ["Article 2", "Article 3", "Article 4"]);
+});

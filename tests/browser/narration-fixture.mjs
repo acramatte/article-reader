@@ -280,7 +280,8 @@ export async function startPasted(page, text = "SYNTHETIC/UI-only narration fixt
   await page.locator("#read-start").click();
 }
 
-export const bookmark = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), BOOKMARK_KEY);
+export const storedJson = (page, key) => page.evaluate((name) => JSON.parse(localStorage.getItem(name)), key);
+export const bookmark = (page) => storedJson(page, BOOKMARK_KEY);
 export const parseSeconds = (text) => Number.parseFloat(String(text).replace(/[^0-9.]/g, ""));
 export async function finishSynthetic(page, fixture, runId) {
   fixture.finish(runId);
