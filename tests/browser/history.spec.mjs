@@ -1,5 +1,5 @@
 import { test, expect } from "./csp-fixture.mjs";
-import { mockNarration } from "./narration-fixture.mjs";
+import { mockNarration, storedJson } from "./narration-fixture.mjs";
 
 const HISTORY_KEY = "reader.history.v1";
 const ARTICLES = {
@@ -47,7 +47,7 @@ test("fetched articles are listed in a local history that reopens them without f
   await expect(page.locator("#history")).toHaveAttribute("open");
   await expect(titles(page)).toHaveText(["Why Slow Bread Tastes Better", "The Secret Life of Tide Pools"]);
   await expect(page.locator("#history-list .history-meta").first()).toContainText("example.org · ");
-  const stored = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)), HISTORY_KEY);
+  const stored = await storedJson(page, HISTORY_KEY);
   expect(stored.map((entry) => [entry.url, entry.text])).toEqual([
     ["https://example.org/slow-bread", ARTICLES["https://example.org/slow-bread"].text],
     ["https://example.com/tide-pools", ARTICLES["https://example.com/tide-pools"].text],
@@ -97,4 +97,103 @@ test("history fits a phone screen (UI-only)", async ({ page }) => {
     expect((await button.boundingBox()).height).toBeGreaterThanOrEqual(44);
   }
   await shot(page, "5-mobile-history");
+});
+
+// Regressions found by adversarial review of PR #43.
+const SEEDED = [
+  { url: "https://example.com/a", title: "Alpha", byline: "By A", text: "Alpha text to read aloud. Second sentence.", fetchedAt: Date.UTC(2026, 10, 3) },
+  { url: "https://example.com/b", title: "Bravo", byline: "By B", text: "Bravo text to read aloud. Second sentence.", fetchedAt: Date.UTC(2026, 10, 2) },
+  { url: "https://example.com/c", title: "Charlie", byline: "By C", text: "Charlie text to read aloud. Second sentence.", fetchedAt: Date.UTC(2026, 10, 1) },
+];
+// Seeds once per tab, so a reload sees what the page itself stored.
+const seed = (page, entries) => page.addInitScript(([key, value]) => {
+  if (!sessionStorage.getItem("seeded")) { localStorage.setItem(key, value); sessionStorage.setItem("seeded", "1"); }
+}, [HISTORY_KEY, JSON.stringify(entries)]);
+
+test("history entries are disabled like Read until voices load, then open (UI-only)", async ({ page }) => {
+  const fixture = await mockNarration(page);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  await page.route("**/api/config", async (route) => { await gate; await route.fallback(); });
+  await seed(page, SEEDED.slice(0, 1));
+  await page.goto("/");
+  const open = page.locator("#history-list .history-open");
+  await expect(open).toHaveCount(1);
+  await expect(page.locator("#read-url")).toBeDisabled();
+  await expect(open).toBeDisabled();
+  // Forgetting an entry needs no voices.
+  await expect(page.locator("#history-list .history-remove")).toBeEnabled();
+  release();
+  await expect(open).toBeEnabled();
+  await open.click();
+  await expect(page.locator("#status")).toHaveText("Playing");
+  expect(fixture.requests).toHaveLength(1);
+});
+
+test("history entries stay disabled when voices fail to load (UI-only)", async ({ page }) => {
+  await mockNarration(page);
+  await page.route("**/api/config", (route) => route.fulfill({ status: 500, json: { error: "down" } }));
+  await seed(page, SEEDED.slice(0, 1));
+  await page.goto("/");
+  await expect(page.locator("#settings-summary")).toHaveText("Voices unavailable");
+  await expect(page.locator("#history-list .history-open")).toBeDisabled();
+});
+
+test("opening a history entry from the keyboard moves focus to Stop (UI-only)", async ({ page }) => {
+  await mockNarration(page);
+  await seed(page, SEEDED.slice(0, 1));
+  await page.goto("/");
+  await expect(page.locator("#read-url")).toBeEnabled();
+  await page.locator("#history-list .history-open").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#status")).toHaveText("Playing");
+  await expect(page.locator("#stop")).toBeFocused();
+});
+
+test("double-clicking an entry's × removes only that entry (UI-only)", async ({ page }) => {
+  await mockNarration(page);
+  await seed(page, SEEDED);
+  await page.goto("/");
+  await expect(page.locator("#read-url")).toBeEnabled();
+  await page.getByRole("button", { name: "Remove “Alpha” from history" }).dblclick();
+  await expect(titles(page)).toHaveText(["Bravo", "Charlie"]);
+  // Keyboard activation still removes one entry per press.
+  await page.getByRole("button", { name: "Remove “Bravo” from history" }).press("Enter");
+  await expect(titles(page)).toHaveText(["Charlie"]);
+});
+
+test("reopening an entry moves it to the top but keeps its fetch date (UI-only)", async ({ page }) => {
+  await mockNarration(page);
+  await seed(page, SEEDED.slice(0, 2));
+  await page.goto("/");
+  await expect(page.locator("#read-url")).toBeEnabled();
+  await page.getByRole("button", { name: /^Bravo/ }).click();
+  await expect(page.locator("#status")).toHaveText("Playing");
+  expect((await storedJson(page, HISTORY_KEY)).map((entry) => [entry.title, entry.fetchedAt])).toEqual([["Bravo", SEEDED[1].fetchedAt], ["Alpha", SEEDED[0].fetchedAt]]);
+});
+
+test("stored history is trimmed to valid, unique entries within the cap (UI-only)", async ({ page }) => {
+  await mockNarration(page);
+  const many = Array.from({ length: 30 }, (_, i) => ({ ...SEEDED[0], url: `https://example.com/${i}`, title: `Article ${i}` }));
+  await seed(page, [{ ...SEEDED[0], url: [SEEDED[0].url], title: "Array URL" }, SEEDED[1], SEEDED[1], ...many]);
+  await page.goto("/");
+  await expect(page.locator("#read-url")).toBeEnabled();
+  await expect(titles(page)).toHaveCount(20);
+  await expect(titles(page).first()).toHaveText("Bravo");
+  await expect(titles(page).nth(1)).toHaveText("Article 0");
+});
+
+test("history follows changes made in another tab (UI-only)", async ({ page, context }) => {
+  await mockNarration(page);
+  await seed(page, SEEDED.slice(0, 2));
+  await page.goto("/");
+  await expect(page.locator("#read-url")).toBeEnabled();
+  const other = await context.newPage();
+  await mockNarration(other);
+  await other.goto("/");
+  await expect(other.locator("#read-url")).toBeEnabled();
+  await other.getByRole("button", { name: "Remove “Alpha” from history" }).click();
+  await expect(titles(page)).toHaveText(["Bravo"]);
+  await other.locator("#history-clear").click();
+  await expect(page.locator("#history")).toBeHidden();
 });

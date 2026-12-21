@@ -4,7 +4,7 @@ import { NarrationHighlight } from "./narration-highlight.mjs";
 import { controls, hasText, isActive, settle, status as playerStatus } from "./reader-mode.mjs";
 import { PlaybackBookmark } from "./public/streaming-state.js";
 import { loadTtsSettings } from "./public/tts-settings.js";
-import { ArticleHistory } from "./public/article-history.js";
+import { ArticleHistory, HISTORY_KEY } from "./public/article-history.js";
 
 const bookmarkReady = Promise.resolve(new PlaybackBookmark());
 const engine = new BrowserTtsEngine();
@@ -57,7 +57,10 @@ function renderControls() {
   if (!view.playback) $("#diagnostics").hidden = true;
   if ($("#fallback-advice").hidden === view.advice) $("#fallback-advice").hidden = !view.advice;
   $("#paste-fallback").classList.toggle("recommended", view.advice);
-  for (const button of $("#history").querySelectorAll("button")) setDisabled(button, view.locked);
+  // Opening an entry starts a narration, like Read; forgetting one only needs the narration to be over.
+  for (const button of $("#history").querySelectorAll("button")) {
+    setDisabled(button, button.classList.contains("history-open") ? !view.canStart : view.locked);
+  }
 }
 
 // Newest first; each entry reopens the stored text without fetching the page again.
@@ -90,14 +93,20 @@ function renderHistory(entries) {
 }
 
 function openHistory(url) {
+  if (active || !reader.ready) return;
   const entry = articleHistory.get(url);
-  if (active || !reader.ready || !entry) return;
+  if (!entry) {
+    renderHistory(articleHistory.list());
+    showFeedback("That article is no longer in your history.");
+    return;
+  }
   article = { title: entry.title, byline: entry.byline, url: entry.url };
   $("#url").value = entry.url;
   textArea.value = entry.text;
-  renderHistory(articleHistory.remember(entry));
-  revealWorkspace();
+  // Read first: it moves focus from the entry to Stop before the list re-renders and collapses.
   read(false);
+  revealWorkspace();
+  renderHistory(articleHistory.remember(entry));
 }
 
 function revealWorkspace() {
@@ -223,7 +232,9 @@ function read(fromUrl) {
     session.unlockAudio();
     $("#diagnostics").hidden = false;
     render({ state: "loading", paused: false, bufferedSeconds: 0, completed: 0, total: 0, firstAudioSeconds: null, underruns: 0 });
-    if (trigger === $("#read-url") || trigger === $("#read-start")) $("#stop").focus({ preventScroll: true });
+    if (trigger === $("#read-url") || trigger === $("#read-start") || $("#history-list").contains(trigger)) {
+      $("#stop").focus({ preventScroll: true });
+    }
     void session.start(async (signal) => {
       let text = input;
       if (fromUrl) {
@@ -268,6 +279,8 @@ $("#history-list").addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (!button || active) return;
   if (button.dataset.url) { openHistory(button.dataset.url); return; }
+  // The next row's × slides under the pointer: a double click must not remove it too.
+  if (event.detail > 1) return;
   const index = [...$("#history-list").children].indexOf(button.closest("li"));
   renderHistory(articleHistory.remove(button.dataset.remove));
   const next = $("#history-list").children[Math.min(index, $("#history-list").children.length - 1)];
@@ -277,6 +290,10 @@ $("#history-clear").addEventListener("click", () => {
   if (active) return;
   renderHistory(articleHistory.clear());
   $("#url").focus();
+});
+// Another tab saved, removed or cleared entries (a null key means it cleared all of localStorage).
+window.addEventListener("storage", (event) => {
+  if (event.key === HISTORY_KEY || event.key === null) renderHistory(articleHistory.list());
 });
 $("#editor").addEventListener("toggle", () => {
   const expanded = String($("#editor").open);

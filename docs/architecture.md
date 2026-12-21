@@ -30,7 +30,7 @@ flowchart LR
 - **`browser-player.mjs`:** Phase state machine (`loading`, `generating`, `playing`, `paused`, `stopping`, `stopped`, `finished`, `error`, `disposed`), synchronous mobile audio unlock, sample-accurate `AudioBufferSourceNode` scheduler, rebuffer hysteresis, backpressure demand reporting, Media Session controls, and `PlaybackBookmark` recovery.
 - **`narration-highlight.mjs`:** CSS Custom Highlight API sentence follower synchronized with `BrowserPlayer.position()`.
 - **`reader-mode.mjs`:** Pure page-mode and status view derivation, including model download/loading progress.
-- **`public/article-history.js`:** `ArticleHistory`, the **Recently read** list: up to 20 extracted articles (URL, title, byline, text) in `localStorage`, newest first, deduplicated by URL, evicting the oldest when storage is full. Reopening one narrates its stored text without calling `/api/article`.
+- **`public/article-history.js`:** `ArticleHistory`, the **Recently read** list: up to 20 extracted articles (URL, title, byline, text) in `localStorage`, most recently read first, deduplicated by URL, evicting the oldest when storage is full. Reopening one narrates its stored text without calling `/api/article`.
 
 ## 4. Runtime flow
 
