@@ -1,9 +1,7 @@
 import { test, expect } from "./csp-fixture.mjs";
 import { paragraphs } from "../fixture.mjs";
+import { BOOKMARK_KEY, bookmark, parseSeconds } from "./narration-fixture.mjs";
 
-const BOOKMARK_KEY = "reader.browser.resume.v1";
-const bookmark = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), BOOKMARK_KEY);
-const parseSeconds = (text) => Number.parseFloat(String(text).replace(/[^0-9.]/g, ""));
 const highlighted = (page) => page.evaluate(() => [...(CSS.highlights.get("narration") ?? [])].map((range) => range.toString()));
 
 // Real end-to-end coverage: real ONNX/WASM Pocket TTS in the browser via /api/models/* proxy.
