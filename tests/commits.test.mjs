@@ -42,11 +42,35 @@ test("release-please's release commit and branch skip the conventions, and nothi
   assert.equal(commitProblems("chore(main): release 1.0.1\n").length, 1);
   assert.match(commitProblems("chore(main): release 1.0.1\n", [...files, "server.mjs"]).join(), /Tests:[\s\S]*server\.mjs changed without/);
   assert.equal(commitProblems("chore: release 1.0.1\n", files).length, 1);
-  assert.deepEqual(branchProblems("release-please--branches--main"), []);
-  assert.deepEqual(branchProblems("release-please--branches--main--components--tts"), []);
-  assert.equal(branchProblems("release-please--branches--feature").length, 1);
-  assert.deepEqual(pullRequestProblems(":robot: I have created a release", "release-please--branches--main"), []);
-  assert.equal(pullRequestProblems(":robot: I have created a release", "chore/release").length, 1);
+  // Only GitHub Actions' pull request from release-please's own branch skips the branch and Tests: rules.
+  const bot = "github-actions[bot]", body = ":robot: I have created a release";
+  for (const branch of ["release-please--branches--main", "release-please--branches--main--components--tts"]) {
+    assert.deepEqual(branchProblems(branch, bot), [], branch);
+    assert.deepEqual(pullRequestProblems(body, branch, bot), [], branch);
+    assert.equal(branchProblems(branch, "someone").length, 1, branch);
+    assert.equal(pullRequestProblems(body, branch, "someone").length, 1, branch);
+  }
+  for (const branch of ["release-please--branches--feature", "release-please--branches--main--x", "release-please--branches--main--components--tts--x", "chore/release"]) {
+    assert.equal(pullRequestProblems(body, branch, bot).length, 1, branch);
+  }
+  assert.equal(branchProblems("release-please--branches--main--x", bot).length, 1);
+});
+
+test("a release commit that renames another file onto a release file gets the usual rules", () => {
+  const repo = mkdtempSync(join(tmpdir(), "commit-rename-"));
+  const git = (...args) => execFileSync("git", ["-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com",
+    "-c", `core.hooksPath=${join(root, ".githooks")}`, ...args], { cwd: root, encoding: "utf8", stdio: "pipe" });
+  git("init", "-q");
+  writeFileSync(join(repo, "server.mjs"), "x\n");
+  git("add", "server.mjs");
+  git("commit", "-q", "-m", "chore: x", "--no-verify");
+  const base = git("rev-parse", "HEAD").trim();
+  git("mv", "server.mjs", "CHANGELOG.md");
+  // The commit-msg hook judges the staged files, and CI each commit's files: both see server.mjs go.
+  assert.throws(() => git("commit", "-q", "-m", "chore(main): release 1.0.1"), /server\.mjs changed without/);
+  git("commit", "-q", "-m", "chore(main): release 1.0.1", "--no-verify");
+  assert.throws(() => execFileSync("node", [join(root, "scripts/check-commits.mjs"), base, "HEAD"], { cwd: repo, stdio: "pipe" }),
+    e => /server\.mjs changed without/.test(e.stderr));
 });
 
 test("pull requests need a <type>/<slug> branch and a Tests: line", () => {
