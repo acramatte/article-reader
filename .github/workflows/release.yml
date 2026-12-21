@@ -2,9 +2,10 @@ name: Release
 
 # release-please keeps a release PR open that bumps package.json and CHANGELOG.md from the conventional
 # commits on main; merging it tags vX.Y.Z and creates the GitHub release. It runs only after the Container
-# workflow succeeds on a push to main, so a release points at a commit whose tests passed and whose image
-# (sha-<commit>) is already in GHCR; that image is then tagged with the version, byte-identical to the
-# tested one. Run it by hand with a tag to backfill or retry the image tag of an existing release.
+# workflow succeeds on a push to main, and creates a release only once the release commit's own Container run
+# has succeeded, so a release points at a commit whose tests passed and whose image (sha-<commit>) is already
+# in GHCR; that image is then tagged with the version, byte-identical to the tested one. Run it by hand with
+# a tag to backfill or retry the image tag of an existing release.
 on:
   workflow_run:
     workflows: [Container]
@@ -36,6 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
       issues: write
       pull-requests: write
@@ -43,10 +45,31 @@ jobs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
+      # release-please releases the merge commit of the release PR, whichever later run of main triggers it.
+      # If that commit's own Container run was cancelled by a newer push, failed or is still running, hold the
+      # release: that commit is untested and has no sha-<commit> image yet. Its Container run succeeding
+      # (re-run it if it was cancelled or failed) triggers this workflow again and releases it.
+      - name: Hold the release until its commit's Container run succeeds
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          hold=false
+          for sha in $(gh pr list --repo "$REPO" --state merged --base main --label "autorelease: pending" --json mergeCommit --jq '.[].mergeCommit.oid'); do
+            runs=$(gh api "repos/$REPO/actions/workflows/container.yml/runs?head_sha=$sha&event=push&branch=main&status=success" --jq .total_count)
+            if [ "$runs" = 0 ]; then
+              hold=true
+              echo "::warning::Release held: $sha has no successful Container run on main yet; re-run it if it was cancelled or failed"
+            fi
+          done
+          echo "hold=$hold" >> "$GITHUB_OUTPUT"
       - id: release
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           target-branch: main
+          skip-github-release: ${{ steps.gate.outputs.hold }}
 
   image:
     name: Tag the release image
